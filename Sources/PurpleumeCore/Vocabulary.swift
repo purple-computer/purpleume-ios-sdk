@@ -1,7 +1,7 @@
 import Foundation
 
 /// Version reported in `join.client.version`.
-public let purpleumeSDKVersion = "0.1.0-beta.0"
+public let purpleumeSDKVersion = "0.1.0-beta.1"
 
 /// Region id, normally `"global"` (purpleUme places the room).
 public typealias RegionId = String

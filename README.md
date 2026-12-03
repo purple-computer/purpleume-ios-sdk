@@ -19,12 +19,12 @@ The first published version supports the region `global`: a token for `global` c
 ## Install
 
 In Xcode: *File > Add Package Dependencies...*, enter
-`https://github.com/purple-computer/purpleume-ios-sdk` and choose *Exact Version* `0.1.0-beta.0`.
+`https://github.com/purple-computer/purpleume-ios-sdk` and choose *Exact Version* `0.1.0-beta.1`.
 Or in `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/purple-computer/purpleume-ios-sdk", exact: "0.1.0-beta.0"),
+    .package(url: "https://github.com/purple-computer/purpleume-ios-sdk", exact: "0.1.0-beta.1"),
 ],
 targets: [
     .target(name: "MyApp", dependencies: [

@@ -176,6 +176,15 @@ extension RoomEngine {
         conn.transport.close(code: code)
     }
 
+    /// Close and give the session up. `leave` goes out even while `joined` is still on its way:
+    /// the server handles messages in order, and without it would hold the session for the
+    /// resume window, visible to the others.
+    func leaveConn(_ conn: SignalConn) {
+        // `join` must be the first message; before it there is no session to leave.
+        if conn.isOpen && conn.nextId > 1 { send(conn, LeaveRequest()) }
+        closeConn(conn)
+    }
+
     /// Treat the connection as dead (it may still look open) and report it as a close.
     func dropConn(_ conn: SignalConn) {
         let wasDone = conn.done

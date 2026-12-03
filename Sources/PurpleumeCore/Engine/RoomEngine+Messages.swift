@@ -502,7 +502,7 @@ extension RoomEngine {
             do {
                 let (conn, joined) = try await openAndJoin(token: token, resume: resume)
                 if isStaleLoop(id) {
-                    closeConn(conn)
+                    leaveConn(conn)
                     return
                 }
                 adopt(conn, joined, askedResume: resume != nil, initial: false)

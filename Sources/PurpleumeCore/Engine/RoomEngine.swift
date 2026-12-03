@@ -215,7 +215,7 @@ public actor RoomEngine {
             if state == .disconnected { throw PurpleumeError(.aborted, "connect was aborted") }
             let (conn, joined) = try await joinFirstAvailable()
             if state == .disconnected {
-                closeConn(conn)
+                leaveConn(conn)
                 throw PurpleumeError(.aborted, "connect was aborted")
             }
             adopt(conn, joined, askedResume: false, initial: true)
@@ -563,7 +563,8 @@ public actor RoomEngine {
             self.signal = nil
             closeConn(signal)
         }
-        if let connecting = connecting { closeConn(connecting) }
+        // A join in flight: the session it opens or resumes is not wanted any more.
+        if let connecting = connecting { leaveConn(connecting) }
 
         let pubs = pubSlots
         pubSlots = []

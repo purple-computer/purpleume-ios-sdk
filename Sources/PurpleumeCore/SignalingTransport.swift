@@ -34,6 +34,13 @@ public final class URLSessionWebSocketTransport: NSObject, SignalingTransport, U
     private var task: URLSessionWebSocketTask?
     private var continuation: AsyncStream<TransportEvent>.Continuation?
     private var finished = false
+    /// Frames handed to the task that it has not written yet.
+    private var unsent = 0
+    /// Set by `close`: the code to close the socket with once everything has been written.
+    private var closingCode: URLSessionWebSocketTask.CloseCode?
+
+    /// How long `close` waits for frames that cannot be written, and then for the close itself.
+    private static let closeGrace: TimeInterval = 2
 
     public override init() {
         super.init()
@@ -72,20 +79,57 @@ public final class URLSessionWebSocketTransport: NSObject, SignalingTransport, U
 
     public func send(text: String) {
         lock.lock()
-        let task = self.task
+        let task = closingCode == nil ? self.task : nil
+        if task != nil { unsent += 1 }
         lock.unlock()
         task?.send(.string(text)) { [weak self] error in
-            if error != nil { self?.finish(code: 1006, reason: "send failed") }
+            guard let self = self else { return }
+            self.lock.lock()
+            self.unsent -= 1
+            let drained = self.unsent == 0 && self.closingCode != nil
+            self.lock.unlock()
+            if error != nil { self.finish(code: 1006, reason: "send failed") }
+            if drained { self.closeSocket() }
         }
     }
 
     public func close(code: Int) {
         lock.lock()
-        let task = self.task
+        if finished || closingCode != nil {
+            lock.unlock()
+            return
+        }
+        closingCode = URLSessionWebSocketTask.CloseCode(rawValue: code) ?? .normalClosure
+        finished = true
+        let drained = unsent == 0
+        let c = continuation
+        continuation = nil
         lock.unlock()
-        let closeCode = URLSessionWebSocketTask.CloseCode(rawValue: code) ?? .normalClosure
-        task?.cancel(with: closeCode, reason: nil)
-        finish(code: 1006, reason: "closed by client")
+        // For the caller the connection ends here. The socket is closed once what was sent before
+        // (a `leave`) has been written: cancelling the task discards frames it still holds.
+        c?.yield(.closed(code: 1006, reason: "closed by client"))
+        c?.finish()
+        if drained {
+            closeSocket()
+        } else {
+            DispatchQueue.global().asyncAfter(deadline: .now() + Self.closeGrace) { self.closeSocket() }
+        }
+    }
+
+    /// Send the close frame and let go of the session. Only the first call has an effect.
+    private func closeSocket() {
+        lock.lock()
+        let session = self.session
+        let task = self.task
+        let code = closingCode ?? .normalClosure
+        self.session = nil
+        lock.unlock()
+        guard let session = session else { return }
+        task?.cancel(with: code, reason: nil)
+        // Invalidating breaks the session -> delegate retain cycle; not at once, so that the close
+        // frame goes out.
+        session.finishTasksAndInvalidate()
+        DispatchQueue.global().asyncAfter(deadline: .now() + Self.closeGrace) { session.invalidateAndCancel() }
     }
 
     private func receiveNext(_ task: URLSessionWebSocketTask) {

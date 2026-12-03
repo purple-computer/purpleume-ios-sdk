@@ -344,6 +344,9 @@ final class EngineJoinTests: EngineTestCase {
         await engine.disconnect()
         let e = await outcome.error()
         XCTAssertEqual(e?.code, .aborted)
+        // Without `leave` the server holds the session for the resume window and the others see a ghost.
+        XCTAssertEqual(t.sent.compactMap { $0["type"] as? String }, ["join", "leave"])
+        XCTAssertEqual(t.clientCloseCode, 1000)
     }
 }
 
@@ -1839,6 +1842,18 @@ final class EngineMiscTests: EngineTestCase {
         // The backoff sleep was cancelled; no further connection is attempted.
         await waitUntil("backoff cancelled") { self.clock.pending(.reconnectDelay).isEmpty }
         XCTAssertEqual(server.transports.count, 1)
+    }
+
+    func testDisconnectWhileRejoiningLeavesTheSession() async throws {
+        let first = try await connect()
+        first.serverClose(1006)
+        await clock.fireWhenPending(.reconnectDelay)
+        let t = try await connection(1)
+        await waitUntil("join") { !t.sent("join").isEmpty }
+        await engine.disconnect()
+        await events.wait("disconnected(client_initiated,-)")
+        XCTAssertEqual(t.sent.compactMap { $0["type"] as? String }, ["join", "leave"])
+        XCTAssertEqual(t.clientCloseCode, 1000)
     }
 
     func testNormalisesStatsFromTheSelectedCandidatePair() async throws {
