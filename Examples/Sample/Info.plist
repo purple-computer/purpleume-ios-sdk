@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>purpleUMe Sample</string>
+	<key>CFBundleExecutable</key>
+	<string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleIdentifier</key>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>$(PRODUCT_NAME)</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSRequiresIPhoneOS</key>
+	<true/>
+	<key>UILaunchScreen</key>
+	<dict/>
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<false/>
+	</dict>
+	<key>UISupportedInterfaceOrientations</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+
+	<!-- Required by the SDK: copy these four entries into your own app's Info.plist. -->
+
+	<!-- publishCamera(): without this key iOS terminates the app on first camera access. -->
+	<key>NSCameraUsageDescription</key>
+	<string>The camera is used for video calls.</string>
+
+	<!-- publishMicrophone(): without this key iOS terminates the app on first microphone access. -->
+	<key>NSMicrophoneUsageDescription</key>
+	<string>The microphone is used for calls.</string>
+
+	<!-- Only when you connect to a server on the local network (rtcUrl override during development). -->
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Used to reach a development server on the local network.</string>
+
+	<!-- Keeps call audio running while the app is in the background.
+	     Without it iOS suspends the app; the SDK reconnects when it returns to the foreground. -->
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
+
+	<!-- Bluetooth headsets need no key: audio routing does not use CoreBluetooth.
+	     publishScreen() (ReplayKit in-app capture) needs no key either; iOS shows its own prompt. -->
+</dict>
+</plist>

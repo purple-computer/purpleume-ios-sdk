@@ -1,0 +1,67 @@
+{
+  "type": "joined",
+  "replyTo": 1,
+  "resumed": true,
+  "participant": {
+    "sid": "pa_01JCM4TA1B8F3H6J9M2P5S7VWX",
+    "identity": "user-42",
+    "grants": {
+      "publish": true,
+      "subscribe": true,
+      "sources": [
+        "camera",
+        "microphone"
+      ]
+    },
+    "tracks": [
+      {
+        "sid": "tr_01JCM4TB4D7G0K3N6Q9R2T5W8Y",
+        "kind": "audio",
+        "source": "microphone",
+        "muted": true,
+        "moderation": "off",
+        "mutedBy": "server"
+      },
+      {
+        "sid": "tr_01JCM4TD8F1J4N7Q0T3W6Y9B2C",
+        "kind": "video",
+        "source": "camera",
+        "muted": false,
+        "moderation": "unavailable",
+        "moderationReason": "project_concurrency",
+        "moderationFailMode": "closed"
+      }
+    ]
+  },
+  "room": {
+    "name": "standup",
+    "sid": "rm_01JCM4T8Z2Q0V7N3K5R9XB6DYE"
+  },
+  "region": "global",
+  "iceServers": [
+    {
+      "urls": [
+        "stun:turn.sjc.purpleume.com:3478"
+      ]
+    }
+  ],
+  "participants": [],
+  "limits": {
+    "maxPublishTracks": 4,
+    "maxSubscribeTracks": 50,
+    "maxParticipants": 50,
+    "maxCameraBitrate": 2000000,
+    "maxScreenBitrate": 2000000,
+    "maxMessageBytes": 65536,
+    "maxResolution": "720p"
+  },
+  "resumeToken": "rt_2b7d9a0c4e6f8a1b3d5c7e9f0a2b4c6d",
+  "resumeWindowMs": 60000,
+  "pingIntervalMs": 10000,
+  "moderation": {
+    "enabled": true,
+    "available": true,
+    "failMode": "closed",
+    "processedIn": "sjc"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "type": "error",
+  "replyTo": 12,
+  "code": "forbidden",
+  "message": "track was muted by the server",
+  "fatal": false
+}

@@ -1,0 +1,9 @@
+{
+  "type": "moderation",
+  "trackSid": "tr_01JCM4TC6E9H2M5P8S1V4X7Z0A",
+  "participantSid": "pa_01JCM4TD8F1J4N7Q0T3W6Y9B2C",
+  "state": "flagged",
+  "category": "sexual",
+  "action": "blur",
+  "incidentId": "inc_01JCM4TE0G3K6P9R2V5X8Z1A4D"
+}

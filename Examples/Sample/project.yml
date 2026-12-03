@@ -1,0 +1,39 @@
+# XcodeGen spec for the sample app (https://github.com/yonaskolb/XcodeGen).
+#   cd Examples/Sample && xcodegen generate && open PurpleumeSample.xcodeproj
+# The generated .xcodeproj is not committed.
+name: PurpleumeSample
+options:
+  bundleIdPrefix: com.purpleume
+  deploymentTarget:
+    iOS: "15.0"
+  createIntermediateGroups: true
+packages:
+  PurpleumeRTC:
+    path: ../..
+targets:
+  PurpleumeSample:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+    dependencies:
+      - package: PurpleumeRTC
+        product: PurpleumeRTC
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.purpleume.sample
+        INFOPLIST_FILE: Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        # WebRTC.xcframework is built without bitcode.
+        ENABLE_BITCODE: NO
+        # Set your team to run on a device:  DEVELOPMENT_TEAM: ABCDE12345
+        CODE_SIGN_STYLE: Automatic
+schemes:
+  PurpleumeSample:
+    build:
+      targets:
+        PurpleumeSample: all
+    run:
+      config: Debug

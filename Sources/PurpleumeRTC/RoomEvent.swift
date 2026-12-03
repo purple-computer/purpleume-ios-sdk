@@ -1,0 +1,81 @@
+#if os(iOS)
+import Foundation
+import PurpleumeCore
+
+/// Something that happened in a room. Delivered through `Room.events` and `RoomDelegate`,
+/// on the main actor, in order.
+///
+/// Cases and their payloads may gain members in minor versions: keep a `default` branch.
+/// The names are those of the Web SDK's events; the two `audio...` cases exist on iOS only.
+public enum RoomEvent: Sendable {
+    /// A remote participant joined. Not fired for participants already present at connect.
+    case participantJoined(participant: RemoteParticipant)
+    /// A remote participant left. Their tracks were unpublished first.
+    case participantLeft(participant: RemoteParticipant)
+    /// A publication appeared. Fires for local and remote publications.
+    case trackPublished(participant: Participant, publication: TrackPublication)
+    /// A publication went away.
+    case trackUnpublished(participant: Participant, publication: TrackPublication)
+    /// A remote track is ready to attach.
+    case trackSubscribed(participant: RemoteParticipant, publication: RemoteTrackPublication, track: Track)
+    /// A remote track stopped being received and was detached.
+    case trackUnsubscribed(participant: RemoteParticipant, publication: RemoteTrackPublication, track: Track)
+    /// A publication was muted or unmuted, by its publisher or by the server. Also fires
+    /// after a resumed reconnect for a track of your own that the server muted or unmuted
+    /// while the connection was down. Your own mute is never undone by a reconnect.
+    case trackMuted(participant: Participant, publication: TrackPublication, muted: Bool)
+    /// The server stopped sending a subscribed track: the downlink cannot carry it. `reason` is
+    /// `"bandwidth"` today.
+    case trackPaused(participant: RemoteParticipant, publication: RemoteTrackPublication, reason: String)
+    /// A paused track is being sent again. Not fired when the pause ends because the
+    /// subscription ended.
+    case trackResumed(participant: RemoteParticipant, publication: RemoteTrackPublication, reason: String)
+    /// A video track was flagged, or a flag cleared. The participant may be you: your own
+    /// tracks are moderated too.
+    ///
+    /// - `notify`: nothing else happens.
+    /// - `blur`: with `autoBlur` (default) the SDK blurs every `VideoView` of the track while flagged.
+    /// - `block`: the server stops forwarding the track while flagged; its `VideoView`s show
+    ///   the placeholder.
+    /// - `disconnect`: the server removes the participant.
+    case moderation(participant: Participant, publication: TrackPublication, state: ModerationState, category: ModerationCategory, action: ModerationAction)
+    /// One moderated video track stopped being analysed, or is analysed again, while moderation
+    /// as a whole is available. With `moderation == .unavailable` and `failMode == .closed` the
+    /// server withholds that track and its `VideoView`s show a placeholder. `reason` is
+    /// open-ended (`"project_concurrency"`, `"node_concurrency"`, `"remote_not_allowed"`,
+    /// `"region_none"`, `"unsupported_codec"`, ...). Also fires after a resumed reconnect
+    /// for a track of your own whose status changed while the connection was down.
+    case trackModerationStatus(participant: Participant, publication: TrackPublication, moderation: TrackModerationState, reason: String?, failMode: ModerationFailMode)
+    /// Moderation became unavailable or recovered, or is processed in another region.
+    case moderationStatus(ModerationStatus)
+    /// The connection was lost and a reconnect attempt is starting. Fires once per attempt.
+    case reconnecting(attempt: Int, delayMs: Int)
+    /// The connection is back. `resumed == false`: the SDK had to join again; sids changed,
+    /// local tracks were republished and subscriptions restored, and `trackUnpublished` /
+    /// `trackPublished` / `trackSubscribed` fired accordingly.
+    case reconnected(resumed: Bool)
+    /// The room ended. Final; fires exactly once per room.
+    case disconnected(reason: DisconnectReason, error: PurpleumeError?)
+    /// A participant's connection quality changed.
+    case connectionQuality(participant: Participant, quality: ConnectionQuality)
+    /// The server throttled this client. The room stays connected.
+    case rateLimited(retryAfterMs: Int?)
+    /// A plan or project limit stopped an operation. The room stays connected. `limit` is the
+    /// identifier the server named: `"publish_tracks"` or `"subscribe_tracks"` today. When the
+    /// server names none: the limit the refused operation is subject to, or `"unknown"`.
+    /// Treat unknown values as opaque. The error thrown by the refused call carries the same
+    /// value in `PurpleumeError.limit`.
+    case limitExceeded(limit: String, message: String)
+    /// Call audio moved to another output (speaker, receiver, headphones, Bluetooth). iOS only.
+    case audioRouteChanged(AudioRoute)
+    /// Another audio session interrupted the call (phone call, Siri, alarm) or the interruption
+    /// ended. iOS only.
+    case audioInterruption(began: Bool)
+}
+
+/// Receives the events of a room on the main actor. An alternative to iterating `Room.events`.
+@MainActor
+public protocol RoomDelegate: AnyObject {
+    func room(_ room: Room, didReceive event: RoomEvent)
+}
+#endif

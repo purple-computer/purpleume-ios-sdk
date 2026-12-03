@@ -1,0 +1,8 @@
+{
+  "type": "error",
+  "replyTo": 1,
+  "code": "limit_exceeded",
+  "message": "the room is full",
+  "fatal": true,
+  "limit": "room_participants"
+}

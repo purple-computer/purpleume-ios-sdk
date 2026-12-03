@@ -1,0 +1,9 @@
+{
+  "type": "candidate",
+  "candidate": {
+    "candidate": "candidate:842163049 1 udp 1677729535 203.0.113.7 51234 typ srflx raddr 192.168.1.20 rport 51234 generation 0 ufrag 4ZcD",
+    "sdpMid": "0",
+    "sdpMLineIndex": 0,
+    "usernameFragment": "4ZcD"
+  }
+}

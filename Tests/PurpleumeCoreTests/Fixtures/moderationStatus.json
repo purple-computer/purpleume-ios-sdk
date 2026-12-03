@@ -1,0 +1,5 @@
+{
+  "type": "moderationStatus",
+  "available": false,
+  "failMode": "closed"
+}

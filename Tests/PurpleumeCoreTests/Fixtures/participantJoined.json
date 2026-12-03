@@ -1,0 +1,10 @@
+{
+  "type": "participantJoined",
+  "participant": {
+    "sid": "pa_01JCM4TD8F1J4N7Q0T3W6Y9B2C",
+    "identity": "user-7",
+    "name": "Ben",
+    "joinedAt": "2026-11-15T09:00:02Z",
+    "tracks": []
+  }
+}

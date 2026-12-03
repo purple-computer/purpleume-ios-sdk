@@ -1,0 +1,22 @@
+{
+  "type": "offer",
+  "id": 7,
+  "sdp": "v=0\r\no=- 4611731400430051336 3 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0 1 2\r\n...",
+  "publications": [
+    {
+      "mid": "0",
+      "source": "microphone"
+    },
+    {
+      "mid": "1",
+      "source": "camera"
+    }
+  ],
+  "subscriptions": [
+    {
+      "mid": "2",
+      "trackSid": "tr_01JCM4TC6E9H2M5P8S1V4X7Z0A",
+      "quality": "low"
+    }
+  ]
+}

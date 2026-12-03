@@ -1,0 +1,8 @@
+{
+  "type": "candidate",
+  "candidate": {
+    "candidate": "candidate:1 1 udp 2130706431 198.51.100.10 40012 typ host",
+    "sdpMid": "0",
+    "sdpMLineIndex": 0
+  }
+}

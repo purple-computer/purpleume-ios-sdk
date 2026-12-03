@@ -1,0 +1,15 @@
+{
+  "type": "answer",
+  "replyTo": 7,
+  "sdp": "v=0\r\no=- 7730461892265112011 3 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0 1 2\r\n...",
+  "publications": [
+    {
+      "mid": "0",
+      "trackSid": "tr_01JCM4TB4D7G0K3N6Q9R2T5W8Y"
+    },
+    {
+      "mid": "1",
+      "trackSid": "tr_01JCM4TD8F1J4N7Q0T3W6Y9B2C"
+    }
+  ]
+}

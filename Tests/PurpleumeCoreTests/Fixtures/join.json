@@ -1,0 +1,10 @@
+{
+  "type": "join",
+  "id": 1,
+  "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImtleV8wMUpDTTRUOFoyUTBWN04zSzVSOVhCNkRZRSJ9.eyJpc3MiOiJrZXlfMDFKQ...",
+  "client": {
+    "sdk": "js",
+    "version": "1.0.0",
+    "platform": "chrome/142"
+  }
+}

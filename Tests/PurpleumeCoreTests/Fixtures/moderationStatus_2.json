@@ -1,0 +1,6 @@
+{
+  "type": "moderationStatus",
+  "available": true,
+  "failMode": "closed",
+  "processedIn": "ams"
+}

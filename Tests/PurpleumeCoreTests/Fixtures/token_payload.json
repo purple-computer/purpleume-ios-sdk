@@ -1,0 +1,20 @@
+{
+  "iss": "key_01JCM4T8Z2Q0V7N3K5R9XB6DYE",
+  "aud": "rtc",
+  "sub": "user-42",
+  "jti": "01JCM4TA1B8F3H6J9M2P5S7VWX",
+  "iat": 1794700800,
+  "nbf": 1794700800,
+  "exp": 1794704400,
+  "room": "standup",
+  "region": "global",
+  "name": "Aiko",
+  "grants": {
+    "publish": true,
+    "subscribe": true,
+    "sources": [
+      "camera",
+      "microphone"
+    ]
+  }
+}

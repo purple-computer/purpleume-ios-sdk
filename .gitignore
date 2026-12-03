@@ -1,0 +1,22 @@
+# SwiftPM
+.build/
+.swiftpm/
+Package.resolved
+*.xcodeproj
+!*.xcodeproj/.gitkeep
+
+# Xcode
+DerivedData/
+xcuserdata/
+*.xcworkspace
+*.xcuserstate
+build/
+
+# XcodeGen output (generated from Examples/Sample/project.yml)
+Examples/Sample/PurpleumeSample.xcodeproj/
+
+# Local WebRTC header copies used for static checks
+Scripts/.webrtc-headers/
+
+# macOS
+.DS_Store

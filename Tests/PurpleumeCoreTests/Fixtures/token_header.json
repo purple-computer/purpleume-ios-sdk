@@ -1,0 +1,5 @@
+{
+  "alg": "EdDSA",
+  "typ": "JWT",
+  "kid": "key_01JCM4T8Z2Q0V7N3K5R9XB6DYE"
+}

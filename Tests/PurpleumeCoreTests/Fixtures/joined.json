@@ -1,0 +1,74 @@
+{
+  "type": "joined",
+  "replyTo": 1,
+  "resumed": false,
+  "participant": {
+    "sid": "pa_01JCM4TA1B8F3H6J9M2P5S7VWX",
+    "identity": "user-42",
+    "name": "Aiko",
+    "grants": {
+      "publish": true,
+      "subscribe": true,
+      "sources": [
+        "camera",
+        "microphone"
+      ]
+    }
+  },
+  "room": {
+    "name": "standup",
+    "sid": "rm_01JCM4T8Z2Q0V7N3K5R9XB6DYE"
+  },
+  "region": "global",
+  "iceServers": [
+    {
+      "urls": [
+        "stun:turn.sjc.purpleume.com:3478"
+      ]
+    },
+    {
+      "urls": [
+        "turn:turn.sjc.purpleume.com:3478?transport=udp",
+        "turn:turn.sjc.purpleume.com:3478?transport=tcp",
+        "turns:turn.sjc.purpleume.com:5349?transport=tcp"
+      ],
+      "username": "1794787200:pa_01JCM4TA1B8F3H6J9M2P5S7VWX",
+      "credential": "pZ0x3kq1mJ8mF0aQ2n7b6Yc4dUs="
+    }
+  ],
+  "participants": [
+    {
+      "sid": "pa_01JCM4TD8F1J4N7Q0T3W6Y9B2C",
+      "identity": "user-7",
+      "name": "Ben",
+      "joinedAt": "2026-11-15T09:00:02Z",
+      "tracks": [
+        {
+          "sid": "tr_01JCM4TC6E9H2M5P8S1V4X7Z0A",
+          "kind": "video",
+          "source": "camera",
+          "muted": false,
+          "moderation": "clear"
+        }
+      ]
+    }
+  ],
+  "limits": {
+    "maxPublishTracks": 4,
+    "maxSubscribeTracks": 50,
+    "maxParticipants": 50,
+    "maxCameraBitrate": 2000000,
+    "maxScreenBitrate": 2000000,
+    "maxMessageBytes": 65536,
+    "maxResolution": "720p"
+  },
+  "resumeToken": "rt_9f3c1e0a7b5d4c2e8a6f0b1d3c5e7a9b",
+  "resumeWindowMs": 60000,
+  "pingIntervalMs": 10000,
+  "moderation": {
+    "enabled": true,
+    "available": true,
+    "failMode": "open",
+    "processedIn": "sjc"
+  }
+}

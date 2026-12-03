@@ -1,0 +1,21 @@
+{
+  "mid": "1",
+  "source": "camera",
+  "layers": [
+    {
+      "rid": "q",
+      "width": 320,
+      "height": 180
+    },
+    {
+      "rid": "h",
+      "width": 640,
+      "height": 360
+    },
+    {
+      "rid": "f",
+      "width": 1280,
+      "height": 720
+    }
+  ]
+}
