@@ -390,10 +390,13 @@ final class WebRTCPeerConnection: NSObject, PeerConnectionAdapter, RTCPeerConnec
     func close() {
         lock.lock()
         handler = nil
-        transceivers.removeAll()
+        // Released after the lock: releasing a transceiver waits for WebRTC's signaling thread,
+        // which may be waiting for this lock in `emit`.
+        let released = transceivers
+        transceivers = [:]
         lock.unlock()
         // [RTCPeerConnection.h] - (void)close
-        pc.close()
+        withExtendedLifetime(released) { pc.close() }
     }
 
     // MARK: RTCPeerConnectionDelegate [RTCPeerConnection.h]
