@@ -665,7 +665,7 @@ final class EventLog: @unchecked Sendable {
         case .session(let s): return "session(\(s.participantSid),resumed=\(s.resumed))"
         case .participantJoined(let p): return "participantJoined(\(p.identity))"
         case .participantUpdated(let p): return "participantUpdated(\(p.identity))"
-        case .participantLeft(let identity): return "participantLeft(\(identity))"
+        case .participantLeft(let identity, let reason): return "participantLeft(\(identity),\(reason ?? "-"))"
         case .localTrackPublished(let info, _): return "localTrackPublished(\(info.sid))"
         case .localTrackUnpublished(let sid): return "localTrackUnpublished(\(sid))"
         case .trackPublished(_, let info): return "trackPublished(\(info.sid))"
@@ -732,7 +732,7 @@ enum Fixture {
         if let room = room { claims["room"] = room }
         if let exp = exp { claims["exp"] = exp }
         for (k, v) in extra { claims[k] = v }
-        let header = try! JSONSerialization.data(withJSONObject: ["alg": "HS256", "typ": "JWT"], options: [.sortedKeys])
+        let header = try! JSONSerialization.data(withJSONObject: ["alg": "EdDSA", "typ": "JWT"], options: [.sortedKeys])
         let payload = try! JSONSerialization.data(withJSONObject: claims, options: [.sortedKeys])
         return b64(header) + "." + b64(payload) + ".c2lnbmF0dXJlLXNpZ25hdHVyZQ"
     }
@@ -767,9 +767,15 @@ enum Fixture {
         resumeToken: String = "rt_0123456789abcdef0123456789abcdef",
         iceServers: [[String: Any]] = Fixture.iceServers,
         moderation: [String: Any] = ["enabled": true, "available": true, "failMode": "open"],
-        maxCameraBitrate: Int = 1_500_000
+        maxCameraBitrate: Int = 1_500_000,
+        maxResolution: String? = nil
     ) -> [String: Any] {
-        [
+        var limits: [String: Any] = [
+            "maxPublishTracks": 4, "maxSubscribeTracks": 50, "maxParticipants": 50,
+            "maxCameraBitrate": maxCameraBitrate, "maxScreenBitrate": 2_500_000, "maxMessageBytes": 65536,
+        ]
+        if let maxResolution = maxResolution { limits["maxResolution"] = maxResolution }
+        return [
             "type": "joined",
             "replyTo": replyTo,
             "resumed": resumed,
@@ -778,10 +784,7 @@ enum Fixture {
             "region": "sjc",
             "iceServers": iceServers,
             "participants": participants,
-            "limits": [
-                "maxPublishTracks": 4, "maxSubscribeTracks": 50, "maxParticipants": 50,
-                "maxCameraBitrate": maxCameraBitrate, "maxScreenBitrate": 2_500_000, "maxMessageBytes": 65536,
-            ],
+            "limits": limits,
             "resumeToken": resumeToken,
             "resumeWindowMs": 60000,
             "pingIntervalMs": 10000,

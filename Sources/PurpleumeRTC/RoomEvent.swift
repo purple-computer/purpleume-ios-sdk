@@ -10,8 +10,12 @@ import PurpleumeCore
 public enum RoomEvent: Sendable {
     /// A remote participant joined. Not fired for participants already present at connect.
     case participantJoined(participant: RemoteParticipant)
-    /// A remote participant left. Their tracks were unpublished first.
-    case participantLeft(participant: RemoteParticipant)
+    /// A remote participant left. Their tracks were unpublished first. `reason` is the server's
+    /// `participantLeft.reason`: `"left"`, `"kicked"`, `"banned"`, `"replaced"`, `"timeout"`,
+    /// `"room_closed"`, `"account_suspended"`, `"moderation"`, `"server_restart"`,
+    /// `"free_allowance_exhausted"`, or a value added later (treat unknown values like `"left"`).
+    /// `nil` when the SDK found the participant gone itself, after a reconnect.
+    case participantLeft(participant: RemoteParticipant, reason: String?)
     /// A publication appeared. Fires for local and remote publications.
     case trackPublished(participant: Participant, publication: TrackPublication)
     /// A publication went away.
@@ -38,7 +42,10 @@ public enum RoomEvent: Sendable {
     /// - `block`: the server stops forwarding the track while flagged; its `VideoView`s show
     ///   the placeholder.
     /// - `disconnect`: the server removes the participant.
-    case moderation(participant: Participant, publication: TrackPublication, state: ModerationState, category: ModerationCategory, action: ModerationAction)
+    ///
+    /// `incidentId` identifies the moderation incident on the server (`moderation.incidentId`,
+    /// the same id as in webhooks and the REST API), when the server gave one.
+    case moderation(participant: Participant, publication: TrackPublication, state: ModerationState, category: ModerationCategory, action: ModerationAction, incidentId: String?)
     /// One moderated video track stopped being analysed, or is analysed again, while moderation
     /// as a whole is available. With `moderation == .unavailable` and `failMode == .closed` the
     /// server withholds that track and its `VideoView`s show a placeholder. `reason` is
@@ -54,7 +61,9 @@ public enum RoomEvent: Sendable {
     /// local tracks were republished and subscriptions restored, and `trackUnpublished` /
     /// `trackPublished` / `trackSubscribed` fired accordingly.
     case reconnected(resumed: Bool)
-    /// The room ended. Final; fires exactly once per room.
+    /// The room ended. Final; fires exactly once per room. When the server sent `kicked` before
+    /// closing, `error.reason` is its reason (`"kicked"`, `"banned"`, `"moderation"`,
+    /// `"room_closed"`, `"free_allowance_exhausted"`, ...) and `error.message` its message.
     case disconnected(reason: DisconnectReason, error: PurpleumeError?)
     /// A participant's connection quality changed.
     case connectionQuality(participant: Participant, quality: ConnectionQuality)
@@ -71,6 +80,19 @@ public enum RoomEvent: Sendable {
     /// Another audio session interrupted the call (phone call, Siri, alarm) or the interruption
     /// ended. iOS only.
     case audioInterruption(began: Bool)
+}
+
+/// A message that arrived (`Room.messages`).
+public struct RoomMessage: Sendable {
+    /// The text as it was sent.
+    public let payload: String
+    public let topic: String?
+    /// Who sent it, as the server knows them. `nil`: your server sent it through the REST API.
+    public let from: MessageSender?
+    /// The sender, when they were in the room as it arrived.
+    public let participant: RemoteParticipant?
+    /// When the server accepted it.
+    public let sentAt: Date
 }
 
 /// Receives the events of a room on the main actor. An alternative to iterating `Room.events`.

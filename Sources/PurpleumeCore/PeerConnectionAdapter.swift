@@ -122,6 +122,39 @@ public enum MediaMath {
         return pixels > 1920 * 1080 ? 2_500_000 : 1_500_000
     }
 
+    /// Largest screen-share picture, width x height, the server forwards in a room of each
+    /// class (`joined.limits.maxResolution`). The same values as the server's
+    /// internal/sfu/roomclass.go: one class step above the room (2560x1440, 3840x2160,
+    /// 7680x4320) with its 1.5 times slack. A class not listed here is not scaled (O3 KU7).
+    public static let screenMaxPixels: [String: Int] = [
+        "720p": 2560 * 1440 * 3 / 2,
+        "1080p": 3840 * 2160 * 3 / 2,
+        "2160p": 7680 * 4320 * 3 / 2,
+    ]
+
+    /// Size a screen share of `width` x `height` is scaled down to in a room of
+    /// `maxResolution`, keeping its proportions (both sides even), or nil when it already
+    /// fits, its size is unknown or the class is unknown.
+    public static func screenShareSize(width: Int, height: Int, maxResolution: String?) -> (width: Int, height: Int)? {
+        guard let cls = maxResolution, let max = screenMaxPixels[cls],
+              width > 0, height > 0, width * height > max else { return nil }
+        let scale = (Double(max) / (Double(width) * Double(height))).squareRoot()
+        var w = Int(Double(width) * scale / 2) * 2
+        var h = Int(Double(height) * scale / 2) * 2
+        // Floating point may land one step over; step down until it fits.
+        while w * h > max {
+            if Double(w) / Double(width) >= Double(h) / Double(height) { w -= 2 } else { h -= 2 }
+        }
+        return (Swift.max(w, 2), Swift.max(h, 2))
+    }
+
+    /// `scaleResolutionDownBy` that makes the encoder send at most `screenShareSize`, or nil
+    /// when the screen share is sent as it is.
+    public static func screenScaleDown(width: Int, height: Int, maxResolution: String?) -> Double? {
+        guard let fit = screenShareSize(width: width, height: height, maxResolution: maxResolution) else { return nil }
+        return Swift.max(Double(width) / Double(fit.width), Double(height) / Double(fit.height))
+    }
+
     /// The cap to use: what the caller wanted (or the default), never above the server's limit.
     /// A limit of 0 means "unknown".
     public static func cap(wanted: Int?, fallback: Int?, limit: Int) -> Int? {

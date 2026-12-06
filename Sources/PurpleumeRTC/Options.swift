@@ -95,6 +95,13 @@ public struct ConnectOptions: Sendable {
     public var edge: EdgeMode
     /// REST API base URL used to look up edges (`edge: .auto`). Default `https://api.purpleume.com`.
     public var apiUrl: String
+    /// Send and receive small text messages (`Room.sendMessage`, `Room.messages`). They use a
+    /// connection of their own, opened after joining and only with this option; whatever happens
+    /// to it, the call goes on. Default false.
+    public var messages: Bool
+    /// Turn on adaptive stream as soon as the room is joined, as `Room.autoPrioritizeVisible`
+    /// does. Default `nil`: off.
+    public var adaptiveStream: AdaptiveStreamOptions?
 
     public init(
         rtcUrl: String? = nil,
@@ -106,10 +113,14 @@ public struct ConnectOptions: Sendable {
         logLevel: LogLevel = .warn,
         logSink: (@Sendable (LogLevel, String) -> Void)? = nil,
         edge: EdgeMode = .auto,
-        apiUrl: String = purpleumeDefaultAPIURL
+        apiUrl: String = purpleumeDefaultAPIURL,
+        messages: Bool = false,
+        adaptiveStream: AdaptiveStreamOptions? = nil
     ) {
+        self.adaptiveStream = adaptiveStream
         self.edge = edge
         self.apiUrl = apiUrl
+        self.messages = messages
         self.rtcUrl = rtcUrl
         self.autoSubscribe = autoSubscribe
         self.tokenProvider = tokenProvider

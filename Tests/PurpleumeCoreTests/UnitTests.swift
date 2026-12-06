@@ -179,6 +179,17 @@ final class TokenTests: XCTestCase {
 }
 
 final class PolicyTests: XCTestCase {
+    func testTheDefaultPolicyGoesOnUntilAMinuteAfterTheResumeWindow() {
+        let d = ReconnectPolicy()
+        XCTAssertFalse(d.exhausted(attempt: 10, elapsedMs: 500_000, resumeWindowMs: 60_000))
+        XCTAssertFalse(d.exhausted(attempt: 11, elapsedMs: 15_000, resumeWindowMs: 60_000))
+        XCTAssertFalse(d.exhausted(attempt: 40, elapsedMs: 119_999, resumeWindowMs: 60_000))
+        XCTAssertTrue(d.exhausted(attempt: 40, elapsedMs: 120_000, resumeWindowMs: 60_000))
+        XCTAssertTrue(ReconnectPolicy(maxAttempts: 3).exhausted(attempt: 4, elapsedMs: 1_000, resumeWindowMs: 60_000))
+        XCTAssertFalse(ReconnectPolicy(maxAttempts: 3).exhausted(attempt: 3, elapsedMs: 1_000, resumeWindowMs: 60_000))
+        XCTAssertTrue(ReconnectPolicy(maxAttempts: 0).exhausted(attempt: 1, elapsedMs: 0, resumeWindowMs: 60_000))
+    }
+
     func testBackoffIsExponentialWithFullJitterAndACap() {
         XCTAssertEqual(backoffDelay(attempt: 1, initialDelayMs: 300, maxDelayMs: 5000, random: 1), 300)
         XCTAssertEqual(backoffDelay(attempt: 2, initialDelayMs: 300, maxDelayMs: 5000, random: 1), 600)
@@ -211,6 +222,23 @@ final class PolicyTests: XCTestCase {
         XCTAssertEqual(ClosePolicy.classify(1015), .resume)
         XCTAssertEqual(ClosePolicy.classify(3000), .resume)
         XCTAssertEqual(ClosePolicy.classify(5000), .resume)
+    }
+
+    func testFatalWireErrorsImplyTheirCloseCode() {
+        // When the close frame after a fatal error is not seen, the error decides the policy.
+        XCTAssertEqual(ClosePolicy.closeCode(forWire: "forbidden"), 4403)
+        XCTAssertEqual(ClosePolicy.classify(ClosePolicy.closeCode(forWire: "forbidden")), .terminal(.forbidden))
+        for code in ["account_suspended", "banned", "limit_exceeded"] {
+            XCTAssertEqual(ClosePolicy.closeCode(forWire: code), 4403, code)
+        }
+        XCTAssertEqual(ClosePolicy.closeCode(forWire: "invalid_request"), 4400)
+        for code in ["unauthorized", "token_expired", "region_mismatch"] {
+            XCTAssertEqual(ClosePolicy.closeCode(forWire: code), 4401, code)
+        }
+        XCTAssertEqual(ClosePolicy.closeCode(forWire: "rate_limited"), 4429)
+        XCTAssertEqual(ClosePolicy.closeCode(forWire: "region_at_capacity"), 4503)
+        XCTAssertEqual(ClosePolicy.closeCode(forWire: "internal"), 1011)
+        XCTAssertEqual(ClosePolicy.closeCode(forWire: "something_new"), 1011)
     }
 
     func testNamesTheReasonWhenARetryableCloseCannotBeRetried() {
@@ -248,6 +276,20 @@ final class PolicyTests: XCTestCase {
         XCTAssertEqual(PurpleumeError.publicCode(wire: "something_new"), .unknown)
         XCTAssertEqual(PurpleumeError.publicCode(wire: nil), .unknown)
 
+        // A code this SDK version does not list is passed through in `serverCode`.
+        let future = PurpleumeError.fromWire(code: "something_new", message: "new", retryAfter: nil)
+        XCTAssertEqual(future.code, .unknown)
+        XCTAssertEqual(future.serverCode, "something_new")
+        XCTAssertEqual(PurpleumeError.fromWire(code: "token_expired", message: nil, retryAfter: nil).serverCode, "token_expired")
+        XCTAssertEqual(PurpleumeError.fromWire(code: "forbidden", message: nil, retryAfter: nil).serverCode, "forbidden")
+        // No code at all: `unknown`, nothing to pass through.
+        XCTAssertNil(PurpleumeError.fromWire(code: nil, message: nil, retryAfter: nil).serverCode)
+        XCTAssertNil(PurpleumeError.fromWire(code: "", message: nil, retryAfter: nil).serverCode)
+        XCTAssertNil(ErrorMessage.undecodable(fatal: true).asError.serverCode)
+        XCTAssertEqual(ErrorMessage.undecodable(fatal: true).asError.code, .unknown)
+        // Errors the SDK raises itself have none.
+        XCTAssertNil(PurpleumeError(.timeout, "x").serverCode)
+
         let rate = PurpleumeError.fromWire(code: "rate_limited", message: "slow down", retryAfter: 7)
         XCTAssertEqual(rate.code, .rateLimited)
         XCTAssertEqual(rate.retryAfterMs, 7000)
@@ -270,7 +312,7 @@ final class PolicyTests: XCTestCase {
         XCTAssertEqual(PurpleumeErrorCode.internal.rawValue, "internal")
         XCTAssertEqual(DisconnectReason.clientInitiated.rawValue, "client_initiated")
         XCTAssertEqual(DisconnectReason.regionAtCapacity.rawValue, "region_at_capacity")
-        XCTAssertEqual(PurpleumeErrorCode.allCases.count, 19)
+        XCTAssertEqual(PurpleumeErrorCode.allCases.count, 20)
     }
 }
 
@@ -572,8 +614,51 @@ final class WireTests: XCTestCase {
         XCTAssertEqual(j.moderation?.failMode, "open")
         XCTAssertEqual(j.moderation?.processedIn, "sjc")
         XCTAssertNil(j.moderation?.unmoderatedReason)
+        XCTAssertEqual(j.limits?.maxResolution, "720p")
+        XCTAssertEqual(j.limits?.maxMessageBytes, 1_048_576)
+        XCTAssertEqual(RoomLimits(try XCTUnwrap(j.limits)).maxResolution, "720p")
+        // No `joined.data` in the example: messages are not offered, so they cannot be sent.
         let perms = RoomEngine.permissions(of: j)
-        XCTAssertEqual(perms, ParticipantPermissions(canPublish: true, canSubscribe: true, sources: [.camera, .microphone]))
+        XCTAssertEqual(perms, ParticipantPermissions(canPublish: true, canSubscribe: true, sources: [.camera, .microphone], canSendMessages: false))
+    }
+
+    func testCanSendMessagesNeedsTheOfferAndNoGrantAgainstIt() throws {
+        // Like the Go SDK (sdk/go/rtc/session.go): `joined.data` present AND `grants.message != false`.
+        func perms(data: String?, message: String?) throws -> Bool {
+            let grants = message.map { ",\"message\":\($0)" } ?? ""
+            let offer = data.map { ",\"data\":\($0)" } ?? ""
+            let json = """
+            {"type":"joined","participant":{"sid":"pa_1","identity":"u","grants":{"publish":true\(grants)}},\
+            "room":{"name":"r","sid":"rm_1"},"participants":[]\(offer)}
+            """
+            let j = try JSONDecoder().decode(JoinedMessage.self, from: Data(json.utf8))
+            return RoomEngine.permissions(of: j).canSendMessages
+        }
+        let offer = "{\"ticket\":\"tk\",\"maxPayloadBytes\":4096}"
+        XCTAssertFalse(try perms(data: nil, message: nil))
+        XCTAssertFalse(try perms(data: nil, message: "true"))
+        XCTAssertTrue(try perms(data: offer, message: nil))
+        XCTAssertTrue(try perms(data: offer, message: "true"))
+        XCTAssertFalse(try perms(data: offer, message: "false"))
+    }
+
+    func testReadsTheRoomLimitsIncludingMaxResolution() throws {
+        func limits(_ json: String) throws -> RoomLimits {
+            RoomLimits(try JSONDecoder().decode(WireLimits.self, from: Data(json.utf8)))
+        }
+        let audio = try limits("{\"maxCameraBitrate\":0,\"maxScreenBitrate\":0,\"maxMessageBytes\":65536,\"maxResolution\":\"audio\"}")
+        XCTAssertEqual(audio.maxResolution, "audio")
+        XCTAssertTrue(audio.isAudioOnly)
+        XCTAssertEqual(audio.maxMessageBytes, 65536)
+        XCTAssertEqual(audio.maxCameraBitrate, 0)
+        // Absent means "720p" (protocol section 3.3).
+        let plain = try limits("{\"maxPublishTracks\":4}")
+        XCTAssertEqual(plain.maxResolution, "720p")
+        XCTAssertFalse(plain.isAudioOnly)
+        XCTAssertNil(plain.maxMessageBytes)
+        XCTAssertEqual(try limits("{\"maxResolution\":\"2160p\"}").maxResolution, "2160p")
+        // A value of the wrong type does not cost the `joined`.
+        XCTAssertEqual(try limits("{\"maxResolution\":7,\"maxPublishTracks\":4}").maxPublishTracks, 4)
     }
 
     func testDecodesEveryServerMessageExample() throws {

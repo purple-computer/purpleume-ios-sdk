@@ -52,7 +52,7 @@
     "maxParticipants": 50,
     "maxCameraBitrate": 2000000,
     "maxScreenBitrate": 2000000,
-    "maxMessageBytes": 65536,
+    "maxMessageBytes": 1048576,
     "maxResolution": "720p"
   },
   "resumeToken": "rt_2b7d9a0c4e6f8a1b3d5c7e9f0a2b4c6d",

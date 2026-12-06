@@ -189,6 +189,7 @@ final class WebRTCPeerConnection: NSObject, PeerConnectionAdapter, RTCPeerConnec
         guard let transceiver = pc.addTransceiver(with: local.rtcTrack, init: initOptions) else {
             throw PurpleumeError(.connectionFailed, "the track could not be added to the PeerConnection")
         }
+        if local.kind == .video { preferCodecs(transceiver, send: true) }
         return register(transceiver)
     }
 
@@ -200,7 +201,28 @@ final class WebRTCPeerConnection: NSObject, PeerConnectionAdapter, RTCPeerConnec
         guard let transceiver = pc.addTransceiver(of: type, init: initOptions) else {
             throw PurpleumeError(.connectionFailed, "a receive transceiver could not be added")
         }
+        if kind == .video { preferCodecs(transceiver, send: false) }
         return register(transceiver)
+    }
+
+    /// Offer only VP8 and H.264 (with RTX, RED and FEC), VP8 first: `VideoCodecPreference`
+    /// (O3 MB2). Without it every section lists every codec the factory knows, and a large
+    /// room's offer can go over the server's 64 KiB limit for one message.
+    private func preferCodecs(_ transceiver: RTCRtpTransceiver, send: Bool) {
+        let factory = WebRTCRuntime.factory
+        // [RTCPeerConnectionFactory.h] -rtpSenderCapabilitiesForKind: / -rtpReceiverCapabilitiesForKind:
+        // [RTCRtpCapabilities.h] NSArray<RTCRtpCodecCapability *> *codecs ; [RTCRtpCodecCapability.h] NSString *name
+        let capabilities = send
+            ? factory.rtpSenderCapabilities(forKind: kRTCMediaStreamTrackKindVideo)
+            : factory.rtpReceiverCapabilities(forKind: kRTCMediaStreamTrackKindVideo)
+        let codecs = capabilities.codecs
+        let chosen = VideoCodecPreference.order(codecs.map { $0.name }).map { codecs[$0] }
+        guard !chosen.isEmpty else { return }
+        // [RTCRtpTransceiver.h] - (BOOL)setCodecPreferences:error: . The deprecated overload
+        // -setCodecPreferences: takes the plain name, so the importer gives this one a `throws`
+        // form that keeps an `error: ()` label. A refusal leaves the defaults in place, which
+        // still work, only with a larger offer.
+        try? transceiver.setCodecPreferences(chosen, error: ())
     }
 
     func setDirection(_ id: TransceiverID, _ direction: TransceiverDirection) {

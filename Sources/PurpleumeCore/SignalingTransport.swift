@@ -59,7 +59,7 @@ public final class URLSessionWebSocketTransport: NSObject, SignalingTransport, U
         queue.maxConcurrentOperationCount = 1
         let session = URLSession(configuration: config, delegate: self, delegateQueue: queue)
         let task = session.webSocketTask(with: url)
-        // Signaling frames are at most 65,536 bytes (protocol section 1); 1 MiB leaves ample headroom.
+        // The limit of what the server sends (what the client sends is limited by limits.maxMessageBytes).
         task.maximumMessageSize = 1 << 20
         lock.lock()
         self.session = session

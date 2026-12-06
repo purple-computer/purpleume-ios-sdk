@@ -8,11 +8,18 @@ public enum SleepTag: String, Sendable {
     case closeWait
     case keepalive
     case operationTimeout
+    case tokenProvider
     case reconnectDelay
     case drainDelay
     case iceGrace
     case qualityMonitor
     case networkProbe
+    case messagesHello
+    case messagesAck
+    case messagesPing
+    case messagesProbe
+    case messagesRetry
+    case adaptiveDebounce
 }
 
 /// Time, timers and randomness. Injected so that nothing in the engine waits on a real clock in tests.

@@ -88,6 +88,34 @@ public struct WireGrants: Decodable, Equatable, Sendable {
     public let publish: Bool?
     public let subscribe: Bool?
     public let sources: [String]?
+    public let message: Bool?
+
+    enum CodingKeys: String, CodingKey { case publish, subscribe, sources, message }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        publish = try c.decodeIfPresent(Bool.self, forKey: .publish)
+        subscribe = try c.decodeIfPresent(Bool.self, forKey: .subscribe)
+        sources = try c.decodeIfPresent([String].self, forKey: .sources)
+        // Nothing about messages may cost the whole `joined`.
+        message = (try? c.decodeIfPresent(Bool.self, forKey: .message)) ?? nil
+    }
+}
+
+/// `joined.data`: messages are available for this session (docs/data.md section 2). Never fails
+/// to decode: nothing about messages may cost the whole `joined`.
+public struct WireDataOffer: Decodable, Equatable, Sendable {
+    /// Secret, like the resume token.
+    public let ticket: String?
+    public let maxPayloadBytes: Int?
+
+    enum CodingKeys: String, CodingKey { case ticket, maxPayloadBytes }
+
+    public init(from decoder: Decoder) throws {
+        let c = try? decoder.container(keyedBy: CodingKeys.self)
+        ticket = try? c?.decode(String.self, forKey: .ticket)
+        maxPayloadBytes = try? c?.decode(Int.self, forKey: .maxPayloadBytes)
+    }
 }
 
 public struct WireLimits: Decodable, Equatable, Sendable {
@@ -97,8 +125,26 @@ public struct WireLimits: Decodable, Equatable, Sendable {
     public var maxCameraBitrate: Int?
     public var maxScreenBitrate: Int?
     public var maxMessageBytes: Int?
+    /// The room's class: `"audio"`, `"720p"`, `"1080p"` or `"2160p"`. Absent means `"720p"`.
+    public var maxResolution: String?
 
     public init() {}
+
+    enum CodingKeys: String, CodingKey {
+        case maxPublishTracks, maxSubscribeTracks, maxParticipants, maxCameraBitrate, maxScreenBitrate, maxMessageBytes, maxResolution
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        maxPublishTracks = try c.decodeIfPresent(Int.self, forKey: .maxPublishTracks)
+        maxSubscribeTracks = try c.decodeIfPresent(Int.self, forKey: .maxSubscribeTracks)
+        maxParticipants = try c.decodeIfPresent(Int.self, forKey: .maxParticipants)
+        maxCameraBitrate = try c.decodeIfPresent(Int.self, forKey: .maxCameraBitrate)
+        maxScreenBitrate = try c.decodeIfPresent(Int.self, forKey: .maxScreenBitrate)
+        maxMessageBytes = try c.decodeIfPresent(Int.self, forKey: .maxMessageBytes)
+        // Added later than the others: a value this SDK cannot read must not cost the `joined`.
+        maxResolution = (try? c.decodeIfPresent(String.self, forKey: .maxResolution)) ?? nil
+    }
 }
 
 /// An `RTCIceCandidateInit`.
@@ -170,6 +216,8 @@ public struct JoinedMessage: Decodable, Sendable {
     public let resumeWindowMs: Int?
     public let pingIntervalMs: Int?
     public let moderation: Moderation?
+    /// Absent: the server offers no messages for this session.
+    public let data: WireDataOffer?
 }
 
 public struct AnswerMessage: Decodable, Sendable {
@@ -210,7 +258,8 @@ public struct ErrorMessage: Decodable, Equatable, Sendable {
 
     /// Stand-in for an `error` message that could not be decoded.
     static func undecodable(fatal: Bool) -> ErrorMessage {
-        ErrorMessage(code: "unknown", message: nil, fatal: fatal, retryAfter: nil, limit: nil, reason: nil)
+        // No code: `asError` reports `unknown` with no `serverCode`.
+        ErrorMessage(code: "", message: nil, fatal: fatal, retryAfter: nil, limit: nil, reason: nil)
     }
 }
 

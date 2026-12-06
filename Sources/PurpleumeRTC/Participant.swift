@@ -55,7 +55,7 @@ public final class LocalParticipant: Participant {
     /// Your publications, keyed by track sid.
     @Published public internal(set) var publications: [String: LocalTrackPublication] = [:]
     /// What the token allows.
-    @Published public internal(set) var permissions = ParticipantPermissions(canPublish: false, canSubscribe: false, sources: [])
+    @Published public internal(set) var permissions = ParticipantPermissions(canPublish: false, canSubscribe: false, sources: [], canSendMessages: false)
     /// True while video you publish is being analysed by moderation: it is enabled for you and
     /// `Room.moderationStatus` says it is available.
     @Published public internal(set) var videoModerated = false

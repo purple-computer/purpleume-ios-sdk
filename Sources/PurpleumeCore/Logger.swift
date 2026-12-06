@@ -3,13 +3,13 @@ import Foundation
 /// Removes secrets from anything that is about to be logged or put into an error.
 ///
 /// Secrets are: the connection token (a JWT), the resume token (`rt_...`), SDP (it carries ICE
-/// credentials and IP addresses) and TURN credentials.
+/// credentials and IP addresses), TURN credentials, and the ticket and payload of messages.
 public enum Redactor {
     public static let placeholder = "[redacted]"
 
     /// Field names whose values are never printed.
     private static let secretKeys: Set<String> = [
-        "token", "resumetoken", "sdp", "credential", "password", "secret", "authorization",
+        "token", "resumetoken", "sdp", "credential", "password", "secret", "authorization", "ticket", "payload",
     ]
 
     // JWT: three base64url segments, the first two being JSON objects ("eyJ...").

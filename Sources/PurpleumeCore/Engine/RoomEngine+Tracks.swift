@@ -8,6 +8,10 @@ extension RoomEngine {
         guard local.permissions.canPublish, local.permissions.sources.contains(source) else {
             throw PurpleumeError(.forbidden, "the token does not allow publishing the \(source.rawValue)")
         }
+        // The server refuses video in an audio-only room (`forbidden`); say so before capturing.
+        if kind == .video, RoomLimits(limits).isAudioOnly {
+            throw PurpleumeError(.forbidden, "this room is audio only (maxResolution \"audio\"): video cannot be published")
+        }
         if pubSlots.contains(where: { $0.source == source && $0.kind == kind }) {
             throw PurpleumeError(.invalidRequest, "a \(source.rawValue) \(kind.rawValue) track is already published")
         }
@@ -24,11 +28,20 @@ extension RoomEngine {
         guard kind == .video else { return ([], []) }
         let limit = request.source == .camera ? (limits.maxCameraBitrate ?? 0) : (limits.maxScreenBitrate ?? 0)
         let hasSize = request.width > 0 && request.height > 0
+        // A screen share larger than the room forwards is scaled down by the encoder (O3 KU7).
+        // A room without `maxResolution` (a server that predates it) is not scaled.
+        let scale = request.source == .screen
+            ? MediaMath.screenScaleDown(width: request.width, height: request.height, maxResolution: limits.maxResolution)
+            : nil
         var fallback: Int?
         if hasSize {
-            fallback = request.source == .camera
-                ? MediaMath.cameraBitrate(width: request.width, height: request.height)
-                : MediaMath.screenBitrate(width: request.width, height: request.height)
+            if request.source == .camera {
+                fallback = MediaMath.cameraBitrate(width: request.width, height: request.height)
+            } else {
+                // The default follows the size that is sent.
+                let sent = MediaMath.screenShareSize(width: request.width, height: request.height, maxResolution: limits.maxResolution)
+                fallback = MediaMath.screenBitrate(width: sent?.width ?? request.width, height: sent?.height ?? request.height)
+            }
         }
         let total = MediaMath.cap(wanted: request.maxBitrate, fallback: fallback, limit: limit)
         // Simulcast is for cameras only: the server refuses a simulcast screen share. A track
@@ -37,13 +50,14 @@ extension RoomEngine {
            let plan = MediaMath.simulcastPlan(width: hasSize ? request.width : 0, height: hasSize ? request.height : 0, totalBps: total) {
             return (plan.encodings, plan.layers)
         }
-        guard let single = total else { return ([], []) }
-        return ([SendEncoding(rid: nil, maxBitrateBps: single, scaleResolutionDownBy: nil)], [])
+        guard total != nil || scale != nil else { return ([], []) }
+        return ([SendEncoding(rid: nil, maxBitrateBps: total, scaleResolutionDownBy: scale)], [])
     }
 
     /// Publish a local track. Returns the server-assigned track sid and the event cursor.
     ///
-    /// - Throws: `forbidden` when the token does not allow the source, `notConnected`,
+    /// - Throws: `forbidden` when the token does not allow the source or the room is audio only
+    ///   and the track is video, `notConnected`,
     ///   `invalidRequest` (ended track, kind/source mismatch, duplicate source),
     ///   `limitExceeded`, `timeout`.
     public func publish(_ request: PublishRequest) async throws -> (sid: String, cursor: Int) {
@@ -234,17 +248,39 @@ extension RoomEngine {
         guard let (participant, pub) = findRemote(trackSid), !pub.gone, pub.quality != quality else { return seq }
         pub.quality = quality
         emit(.subscriptionState(identity: participant.identity, sid: pub.sid, subscribed: pub.subscribed, quality: quality, priority: pub.priority))
-        // `subscriptionQuality` addresses a mid the server has bound: never send it before the
-        // offer that carries the subscription has been answered. Until then, and while there is
-        // no connection, the next offer carries the value.
+        sendWantedQuality(pub)
+        return seq
+    }
+
+    /// Tell the server the quality `pub` is wanted in now, if that changed. `subscriptionQuality`
+    /// addresses a mid the server has bound: never send it before the offer that carries the
+    /// subscription has been answered. Until then, and while there is no connection, the next
+    /// offer carries the value.
+    func sendWantedQuality(_ pub: RemotePub) {
+        let quality = pub.wantedQuality
         if state == .connected, pub.kind == .video,
-           let slot = subSlots.first(where: { $0.pub === pub }), slot.established,
+           let slot = subSlots.first(where: { $0.pub === pub }), slot.established, slot.offeredQuality != quality,
            let pc = pc, let mid = pc.mid(of: slot.transceiver), let signal = signal, signal.isOpen {
             let id = send(signal, SubscriptionQualityRequest(mid: mid, quality: quality))
             slot.offeredQuality = quality
             qualityRequests.insert(id)
             if qualityRequests.count > 64, let oldest = qualityRequests.min() { qualityRequests.remove(oldest) }
         }
+    }
+
+    /// Apply what adaptive stream calls for, per track sid (`nil`: it has no say any more). The
+    /// application's own quality and priority stay as they are and keep their upper hand: the
+    /// quality asked of the server is the lower of the two, and visibility only orders tracks
+    /// of the same priority. Unknown tracks are ignored. Never throws.
+    @discardableResult
+    public func setAdaptive(_ states: [String: AdaptiveState?]) -> Int {
+        let before = orderedSubscriptions().map { $0.pub.sid }
+        for (sid, state) in states {
+            guard let (_, pub) = findRemote(sid), !pub.gone, pub.adaptive != state else { continue }
+            pub.adaptive = state
+            sendWantedQuality(pub)
+        }
+        if orderedSubscriptions().map({ $0.pub.sid }) != before && state == .connected { requestOffer() }
         return seq
     }
 
@@ -306,11 +342,11 @@ extension RoomEngine {
         for t in w.tracks ?? [] { addPublication(p, t, subscribe: options.autoSubscribe) }
     }
 
-    func removeParticipant(_ p: RemotePart, negotiate: Bool) {
+    func removeParticipant(_ p: RemotePart, negotiate: Bool, reason: String? = nil) {
         dropPublications(p, negotiate: negotiate)
         if participants[p.identity] === p { participants[p.identity] = nil }
         if bySid[p.sid] === p { bySid[p.sid] = nil }
-        emit(.participantLeft(identity: p.identity))
+        emit(.participantLeft(identity: p.identity, reason: reason))
     }
 
     func dropPublications(_ p: RemotePart, negotiate: Bool) {

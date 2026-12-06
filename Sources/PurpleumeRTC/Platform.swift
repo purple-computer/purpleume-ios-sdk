@@ -10,6 +10,9 @@ import UIKit
 /// The SDK configures `AVAudioSession` for `playAndRecord` when the room connects (unless
 /// `ConnectOptions.audio.manageSession` is false) and follows route changes: plugging in a
 /// headset or connecting a Bluetooth device moves the audio there without any call.
+///
+/// With several rooms connected at once, the first one configures the session (with its own
+/// `AudioOptions`) and the session is deactivated only when the last one disconnects.
 @MainActor
 public final class AudioSessionController: ObservableObject {
     /// Where call audio is playing right now.
@@ -52,6 +55,12 @@ public final class AudioSessionController: ObservableObject {
                 Task { @MainActor in onEvent(.audioInterruption(began: began)) }
             })
         guard options.manageSession, !active else { return }
+        // One audio session for the process, shared by every room (O3 MB16): the first room
+        // configures and activates it, the others use it as it is.
+        guard AudioSessionUsers.shared.acquire() else {
+            active = true
+            return
+        }
         do {
             try adapter.configure(
                 videoChat: options.mode == .videoChat,
@@ -61,6 +70,7 @@ public final class AudioSessionController: ObservableObject {
             route = adapter.currentRoute
         } catch {
             // The call can still work on the session the app (or a previous call) left in place.
+            _ = AudioSessionUsers.shared.release()
         }
     }
 
@@ -68,7 +78,8 @@ public final class AudioSessionController: ObservableObject {
         adapter.stopObserving()
         guard options.manageSession, active else { return }
         active = false
-        adapter.deactivate()
+        // Only the last room deactivates it, so that leaving one room does not silence another.
+        if AudioSessionUsers.shared.release() { adapter.deactivate() }
     }
 }
 

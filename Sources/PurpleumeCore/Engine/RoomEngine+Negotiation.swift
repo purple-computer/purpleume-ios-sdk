@@ -73,6 +73,7 @@ extension RoomEngine {
     public func networkChanged() {
         guard state == .connected, pc != nil else { return }
         log.info("network path changed, restarting ICE")
+        messages?.probe()
         requestOffer(iceRestart: true)
         guard let signal = signal, signal.isOpen else { return }
         let sentAt = scheduler.nowMs()
@@ -190,12 +191,16 @@ extension RoomEngine {
 
     /// The offer's `subscriptions`, in bandwidth priority order (section 4.10): the server
     /// shares a short downlink in the order of this list. Tracks with a higher priority number
-    /// come first, tracks with the same number in the order they were subscribed.
+    /// come first; with the same number, tracks adaptive stream sees on screen before hidden
+    /// ones, then the order they were subscribed.
     func orderedSubscriptions() -> [SubSlot] {
         let indexed = Array(subSlots.enumerated())
         let sorted = indexed.sorted { a, b in
             if a.element.pub.priority != b.element.pub.priority {
                 return a.element.pub.priority > b.element.pub.priority
+            }
+            if a.element.pub.seen != b.element.pub.seen {
+                return a.element.pub.seen
             }
             return a.offset < b.offset
         }
@@ -241,7 +246,7 @@ extension RoomEngine {
         for slot in subs {
             guard let mid = pc.mid(of: slot.transceiver) else { continue }
             // Declarative: an offer that omits the quality resets it to `auto`, so repeat it.
-            let quality: VideoQuality? = slot.pub.kind == .video ? slot.pub.quality : nil
+            let quality: VideoQuality? = slot.pub.kind == .video ? slot.pub.wantedQuality : nil
             slot.offeredQuality = quality
             subscriptions.append(OfferRequest.Subscription(mid: mid, trackSid: slot.pub.sid, quality: quality))
         }
@@ -315,9 +320,9 @@ extension RoomEngine {
             if !slot.established { establishSubscription(slot) }
             // The quality changed while this offer was unanswered. The mid is bound now, so the
             // server can be told without waiting for another offer.
-            if slot.established, slot.pub.kind == .video, let offered = slot.offeredQuality, offered != slot.pub.quality {
-                slot.offeredQuality = slot.pub.quality
-                let id = send(signal, SubscriptionQualityRequest(mid: mid, quality: slot.pub.quality))
+            if slot.established, slot.pub.kind == .video, let offered = slot.offeredQuality, offered != slot.pub.wantedQuality {
+                slot.offeredQuality = slot.pub.wantedQuality
+                let id = send(signal, SubscriptionQualityRequest(mid: mid, quality: slot.pub.wantedQuality))
                 qualityRequests.insert(id)
             }
         }

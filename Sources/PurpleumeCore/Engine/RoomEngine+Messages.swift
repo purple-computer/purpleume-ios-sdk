@@ -48,7 +48,7 @@ extension RoomEngine {
 
         case "participantLeft":
             guard let left = m.decode(ParticipantLeftMessage.self), let p = bySid[left.participantSid] else { return }
-            removeParticipant(p, negotiate: true)
+            removeParticipant(p, negotiate: true, reason: left.reason ?? "left")
 
         case "trackPublished":
             guard let tp = m.decode(TrackPublishedMessage.self), let p = bySid[tp.participantSid] else { return }
@@ -367,6 +367,9 @@ extension RoomEngine {
 
     func closeError(_ reason: DisconnectReason, _ info: CloseInfo) -> PurpleumeError? {
         if let fatal = info.fatalError { return fatal.asError }
+        // The advisory `kicked` before the close says why: keep its reason and message, whatever
+        // the close code.
+        if let kicked = info.kicked { return RoomEngine.kickedError(kicked, closeCode: info.code) }
         switch reason {
         case .kicked, .roomClosed, .replaced, .serverRestart, .idleTimeout:
             return nil
@@ -385,8 +388,25 @@ extension RoomEngine {
         }
     }
 
+    /// The error of `disconnected` after a `kicked` message (protocol section 5.2): `reason` is
+    /// `kicked.reason`, `message` its message. The code follows the reason where it names a public
+    /// one (`account_suspended`, `banned`), else the close code (`4000` / `4403`: `forbidden`); a
+    /// room that was closed or a session that was replaced is `notConnected`.
+    static func kickedError(_ kicked: KickedMessage, closeCode: Int) -> PurpleumeError {
+        var code = PurpleumeError.publicCode(wire: kicked.reason)
+        if code == .unknown {
+            switch closeCode {
+            case 4000, 4403: code = .forbidden
+            default: code = .notConnected
+            }
+        }
+        let text = (kicked.message?.isEmpty == false) ? kicked.message! : "removed from the room (\(kicked.reason))"
+        return PurpleumeError(code, text, retryable: false, reason: kicked.reason)
+    }
+
     func enterReconnecting(_ action: CloseAction, retryAfterMs: Int?, immediate: Bool) {
         setState(.reconnecting)
+        messages?.pause()
         stopMonitor()
         restartTimer?.cancel()
         restartTimer = nil
@@ -427,7 +447,7 @@ extension RoomEngine {
 
         while true {
             attempt += 1
-            if attempt > policy.maxAttempts {
+            if policy.exhausted(attempt: attempt, elapsedMs: scheduler.nowMs() - droppedAt, resumeWindowMs: resumeWindowMs) {
                 finalize(.reconnectFailed, error: lastError ?? PurpleumeError(.connectionFailed, "the connection could not be re-established"))
                 return
             }
@@ -455,7 +475,12 @@ extension RoomEngine {
                rejected || Token.isExpired(claims, nowMs: scheduler.nowMs()) || (fresh && !fetchedForRestart) {
                 if rejected { tokenRetried = true }
                 do {
-                    let newToken = try await provider()
+                    // An application that never answers must not keep the room reconnecting
+                    // for ever (O3 MB14): after `tokenProviderTimeoutMs` it counts as a failure.
+                    let newToken = try await withDeadline(
+                        ms: EngineConstants.tokenProviderTimeoutMs, tag: .tokenProvider, scheduler: scheduler,
+                        message: "the token provider did not answer within \(EngineConstants.tokenProviderTimeoutMs / 1000) seconds",
+                        provider)
                     if isStaleLoop(id) { return }
                     let newClaims = try Token.decode(newToken)
                     // The node in use accepts any token of its region; only another region moves the room.

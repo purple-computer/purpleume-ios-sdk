@@ -20,6 +20,8 @@ public struct EngineOptions: Sendable {
     public var edge: EdgeMode
     /// REST API base URL used to look up edges.
     public var apiUrl: String
+    /// Open the connection for messages (`RoomEngine.messages`). Default false.
+    public var messages: Bool
 
     public init(
         rtcUrl: String? = nil,
@@ -28,7 +30,8 @@ public struct EngineOptions: Sendable {
         tokenProvider: (@Sendable () async throws -> String)? = nil,
         platform: String? = nil,
         edge: EdgeMode = .auto,
-        apiUrl: String = purpleumeDefaultAPIURL
+        apiUrl: String = purpleumeDefaultAPIURL,
+        messages: Bool = false
     ) {
         self.rtcUrl = rtcUrl
         self.autoSubscribe = autoSubscribe
@@ -37,6 +40,7 @@ public struct EngineOptions: Sendable {
         self.platform = platform
         self.edge = edge
         self.apiUrl = apiUrl
+        self.messages = messages
     }
 }
 
@@ -130,6 +134,8 @@ public struct SessionInfo: Equatable, Sendable {
     public let resumed: Bool
     /// The node this session is on: the region's home or one of its edges.
     public let connection: ConnectionInfo
+    /// `joined.limits`, including the room's `maxResolution`.
+    public let limits: RoomLimits
 }
 
 public struct ParticipantInfo: Equatable, Sendable {
@@ -158,7 +164,10 @@ public enum EngineEvent: Sendable {
     case participantJoined(ParticipantInfo)
     /// Sid, name or metadata of a known identity changed (after a rejoin or resume).
     case participantUpdated(ParticipantInfo)
-    case participantLeft(identity: String)
+    /// `reason`: `participantLeft.reason` as the server sent it (`"left"`, `"kicked"`,
+    /// `"timeout"`, ..., open-ended); `nil` when the SDK removed the participant itself (gone
+    /// from the room after a resume or rejoin, or replaced by a new session of the same identity).
+    case participantLeft(identity: String, reason: String?)
     case localTrackPublished(PublicationInfo, media: LocalMediaHandle)
     case localTrackUnpublished(sid: String)
     case trackPublished(identity: String, PublicationInfo)
@@ -338,9 +347,15 @@ final class PubSlot {
     }
 
     /// Idle transceivers are only reused for the same kind and the same set of rids: switching
-    /// simulcast on or off needs a new transceiver (protocol section 3.2).
+    /// simulcast on or off needs a new transceiver (protocol section 3.2). A single encoding
+    /// scaled down (a screen share larger than the room forwards, O3 KU7) keeps its scale for
+    /// life, so it is only reused for the same scale.
     var poolKey: String {
-        kind.rawValue + "/" + encodings.compactMap { $0.rid }.joined(separator: ",")
+        let rids = encodings.compactMap { $0.rid }.joined(separator: ",")
+        if encodings.count == 1, encodings[0].rid == nil, let scale = encodings[0].scaleResolutionDownBy {
+            return kind.rawValue + "/" + rids + "@" + String(scale)
+        }
+        return kind.rawValue + "/" + rids
     }
 }
 
@@ -358,6 +373,8 @@ final class RemotePub {
     var quality: VideoQuality = .auto
     /// Higher numbers get bandwidth first; equal numbers in the order they were subscribed.
     var priority = 0
+    /// What adaptive stream calls for (`setAdaptive`); `nil` while it has no say.
+    var adaptive: AdaptiveState?
     /// Set when the publication went away; calls on it then fail.
     var gone = false
     /// The track is `unavailable` for a reason of its own (`trackModerationStatus`).
@@ -374,6 +391,14 @@ final class RemotePub {
     var info: PublicationInfo {
         PublicationInfo(sid: sid, kind: kind, source: source, muted: muted, moderation: moderation, moderationAction: moderationAction, layers: layers)
     }
+
+    /// The quality asked of the server: the application's, lowered by adaptive stream.
+    var wantedQuality: VideoQuality {
+        lowerQuality(quality, adaptive?.quality ?? .auto)
+    }
+
+    /// False when adaptive stream sees no view of it on screen.
+    var seen: Bool { adaptive?.visible ?? true }
 }
 
 final class RemotePart {
@@ -436,4 +461,6 @@ enum EngineConstants {
     static let networkProbeMs = 3_000
     /// `trackModerationStatus` messages kept for tracks of our own whose sid is not known yet.
     static let maxEarlyTrackStatus = 8
+    /// How long a reconnect waits for `tokenProvider` before counting it as failed (O3 MB14).
+    static let tokenProviderTimeoutMs = 10_000
 }

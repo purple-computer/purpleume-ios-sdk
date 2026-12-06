@@ -25,6 +25,9 @@ public actor RoomEngine {
     private nonisolated let eventSink: AsyncStream<SequencedEvent>.Continuation
     private(set) var seq = 0
 
+    /// Only with `EngineOptions.messages`. Nothing that happens to it reaches the engine.
+    public nonisolated let messages: MessageConnection?
+
     // MARK: Session
 
     var token: String
@@ -110,6 +113,9 @@ public actor RoomEngine {
         self.scheduler = dependencies.scheduler
         self.log = dependencies.logger
         self.policy = options.reconnect
+        self.messages = options.messages
+            ? MessageConnection(makeTransport: dependencies.makeTransport, scheduler: dependencies.scheduler, logger: dependencies.logger)
+            : nil
         self.token = token
         self.claims = claims
         self.url = url
@@ -137,6 +143,9 @@ public actor RoomEngine {
     public var cursor: Int { seq }
 
     public var currentState: RoomState { state }
+
+    /// The limits stated by the latest `joined` (also after a resume or rejoin).
+    public var currentLimits: RoomLimits { RoomLimits(limits) }
 
     /// Latest signaling round trip measured from `ping`/`pong`, ms.
     public var signalingRttMs: Double? { signal?.rttMs }
@@ -227,6 +236,7 @@ public actor RoomEngine {
             let aborted = finalReason == .clientInitiated
             if state != .disconnected {
                 state = .disconnected
+                messages?.stop()
                 emit(.stateChanged(.disconnected))
                 eventSink.finish()
             }
@@ -324,7 +334,9 @@ public actor RoomEngine {
         return ParticipantPermissions(
             canPublish: grants?.publish != false,
             canSubscribe: grants?.subscribe != false,
-            sources: sources)
+            sources: sources,
+            // Like the Go SDK: only when messages are offered for this session at all.
+            canSendMessages: joined.data != nil && grants?.message != false)
     }
 
     /// Make `conn` the room's connection and apply what `joined` says.
@@ -339,6 +351,8 @@ public actor RoomEngine {
             if let v = l.maxCameraBitrate { limits.maxCameraBitrate = v }
             if let v = l.maxScreenBitrate { limits.maxScreenBitrate = v }
             if let v = l.maxMessageBytes { limits.maxMessageBytes = v }
+            // Stated in every `joined` that has `limits`; absent means "720p".
+            limits.maxResolution = l.maxResolution
         }
         pendingMutes.removeAll()
         qualityRequests.removeAll()
@@ -365,6 +379,7 @@ public actor RoomEngine {
             if before != moderationStatus { emit(.moderationStatus(moderationStatus)) }
             emit(.reconnected(resumed: resumed))
         }
+        messages?.update(rtcURL: url, participantSid: joined.participant.sid, offer: joined.data)
         // Messages that arrived between `joined` and this point (for example the
         // `subscriptionPaused` the server repeats after a resume) are handled now, in order.
         conn.adopted = true
@@ -387,7 +402,8 @@ public actor RoomEngine {
             videoModerationEnabled: moderationEnabled,
             unmoderatedReason: unmoderatedReason,
             resumed: resumed,
-            connection: connection)
+            connection: connection,
+            limits: RoomLimits(limits))
     }
 
     private func pubKey(_ identity: String, _ source: TrackSource, _ kind: TrackKind) -> String {
@@ -545,6 +561,7 @@ public actor RoomEngine {
         state = .disconnected
         finalReason = reason
         finalError = error
+        messages?.stop()
         loopId += 1
         reconnectTask?.cancel()
         reconnectTask = nil
@@ -590,6 +607,16 @@ public actor RoomEngine {
         emit(.stateChanged(.disconnected))
         emit(.disconnected(reason: reason, error: error))
         eventSink.finish()
+    }
+
+    // MARK: - Messages
+
+    /// Send a small text message to the room, or to the identities in `to`.
+    public nonisolated func sendMessage(_ payload: String, topic: String? = nil, to: [String]? = nil) async throws -> SentMessage {
+        guard let messages = messages else {
+            throw PurpleumeError(.notConnected, "connect with ConnectOptions(messages: true) to use messages", retryable: false)
+        }
+        return try await messages.send(payload, topic: topic, to: to)
     }
 
     // MARK: - Stats and quality

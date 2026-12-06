@@ -82,6 +82,8 @@ class EngineTestCase: XCTestCase {
         moderation: [String: Any]? = nil,
         maxCameraBitrate: Int = 1_500_000,
         ownTracks: [[String: Any]]? = nil,
+        data: Any? = nil,
+        maxResolution: String? = nil,
         file: StaticString = #filePath,
         line: UInt = #line
     ) async throws -> FakeTransport {
@@ -90,13 +92,14 @@ class EngineTestCase: XCTestCase {
         guard let join = t.sent("join").first else { throw TestTimeout() }
         var message = Fixture.joined(
             replyTo: join.id, sid: sid, resumed: resumed, participants: participants,
-            resumeToken: resumeToken, maxCameraBitrate: maxCameraBitrate)
+            resumeToken: resumeToken, maxCameraBitrate: maxCameraBitrate, maxResolution: maxResolution)
         if let grants = grants {
             var p = message["participant"] as? [String: Any] ?? [:]
             p["grants"] = grants
             message["participant"] = p
         }
         if let moderation = moderation { message["moderation"] = moderation }
+        if let data = data { message["data"] = data }
         // `joined.participant.tracks`: the state of our own tracks, sent on a resume.
         if let ownTracks = ownTracks {
             var p = message["participant"] as? [String: Any] ?? [:]
@@ -116,6 +119,7 @@ class EngineTestCase: XCTestCase {
         grants: [String: Any]? = nil,
         moderation: [String: Any]? = nil,
         maxCameraBitrate: Int = 1_500_000,
+        maxResolution: String? = nil,
         file: StaticString = #filePath,
         line: UInt = #line
     ) async throws -> FakeTransport {
@@ -124,7 +128,7 @@ class EngineTestCase: XCTestCase {
         let outcome = Outcome { try await engine.connect() }
         let t = try await completeJoin(
             0, participants: participants, grants: grants, moderation: moderation,
-            maxCameraBitrate: maxCameraBitrate, file: file, line: line)
+            maxCameraBitrate: maxCameraBitrate, maxResolution: maxResolution, file: file, line: line)
         _ = try await outcome.value(file: file, line: line)
         return t
     }
@@ -180,6 +184,19 @@ class EngineTestCase: XCTestCase {
     }
 
     var peer: FakePeer { peers.peers[peers.peers.count - 1] }
+
+    /// The error of the `disconnected` event, once there is one.
+    func disconnectError() -> PurpleumeError? {
+        for case .disconnected(_, let error) in events.events { return error }
+        return nil
+    }
+
+    /// The latest `session` event.
+    func lastSession() -> SessionInfo? {
+        var last: SessionInfo?
+        for case .session(let info) in events.events { last = info }
+        return last
+    }
 
     /// The n-th connection (0-based) the engine opened.
     func connection(_ index: Int, file: StaticString = #filePath, line: UInt = #line) async throws -> FakeTransport {
@@ -792,7 +809,7 @@ final class EngineSubscribeTests: EngineTestCase {
         t.push(["type": "participantLeft", "participantSid": "pa_ben", "reason": "left"])
         let last = try await answer(t, 2)
         XCTAssertEqual(last.entries("subscriptions").count, 0)
-        await events.wait("participantLeft(user-7)")
+        await events.wait("participantLeft(user-7,left)")
         XCTAssertEqual(events.count("trackUnpublished(tr_ben_mic)"), 1)
         XCTAssertTrue(peer.transceivers.allSatisfy { $0.direction == .inactive })
     }
@@ -988,6 +1005,18 @@ final class EngineMuteModerationTests: EngineTestCase {
         t.push(["type": "trackMuted", "participantSid": "pa_ben", "trackSid": "tr_ben_cam", "muted": false, "by": "publisher"])
         await events.wait("trackMuted(user-7,tr_ben_cam,false)")
         XCTAssertEqual(events.count("trackMuted"), 2)
+    }
+
+    func testTheModerationIncidentIdReachesTheEvent() async throws {
+        let t = try await connect(options: EngineOptions(autoSubscribe: false), participants: [ben])
+        t.push(["type": "moderation", "trackSid": "tr_ben_cam", "participantSid": "pa_ben", "state": "flagged", "category": "sexual", "action": "blur", "incidentId": "inc_01JCM4TE0G3K6P9R2V5X8Z1A4D"])
+        t.push(["type": "moderation", "trackSid": "tr_ben_cam", "participantSid": "pa_ben", "state": "clear", "category": "sexual", "action": "blur"])
+        await events.wait("moderation", count: 2)
+        let ids: [String?] = events.events.compactMap {
+            if case .moderation(_, _, _, _, _, let incidentId) = $0 { return .some(incidentId) }
+            return nil
+        }
+        XCTAssertEqual(ids, ["inc_01JCM4TE0G3K6P9R2V5X8Z1A4D", nil])
     }
 
     func testReportsModerationForRemoteTracksAndForTheLocalPreview() async throws {
@@ -1501,6 +1530,35 @@ final class EngineReconnectTests: EngineTestCase {
         XCTAssertEqual(server.transports.count, 2)
     }
 
+    func testATokenProviderThatNeverAnswersTimesOutAfterTenSeconds() async throws {
+        // O3 MB14: the provider ignores cancellation and does not return.
+        let hold = Hold()
+        defer { hold.release() }
+        let t = try await connect(options: EngineOptions(tokenProvider: {
+            await hold.wait()
+            return "never"
+        }))
+        t.serverClose(4401)
+        await clock.fireWhenPending(.reconnectDelay)
+        let waited = await clock.fireWhenPending(.tokenProvider)
+        XCTAssertEqual(waited, 10_000)
+        await events.wait("disconnected(unauthorized,timeout)")
+        XCTAssertEqual(server.transports.count, 1, "no join without a token")
+    }
+
+    func testATokenProviderThatAnswersInTimeIsNotCutShort() async throws {
+        let replacement = Fixture.token(room: "standup", extra: ["jti": "second"])
+        let box = TokenBox(replacement)
+        let t = try await connect(options: EngineOptions(tokenProvider: { try box.next() }))
+        t.serverClose(4401)
+        await clock.fireWhenPending(.reconnectDelay)
+        let t2 = try await connection(1)
+        await waitUntil("join") { !t2.sent("join").isEmpty }
+        XCTAssertEqual(t2.sent("join")[0]["token"] as? String, replacement)
+        // The deadline's timer is gone once the provider answered.
+        await waitUntil("no token timer") { self.clock.pending(.tokenProvider).isEmpty }
+    }
+
     func testEndsWithUnauthorizedWhenTheTokenIsRejectedAndThereIsNoProvider() async throws {
         let t = try await connect()
         t.serverClose(4401)
@@ -1579,8 +1637,62 @@ final class EngineReconnectTests: EngineTestCase {
         let t = try await connect()
         t.push(["type": "kicked", "reason": "moderation", "message": "Removed by video moderation"])
         t.serverClose(4000)
-        await events.wait("disconnected(kicked,-)")
+        await events.wait("disconnected(kicked,forbidden)")
         XCTAssertEqual(server.transports.count, 1)
+        let e = disconnectError()
+        XCTAssertEqual(e?.reason, "moderation")
+        XCTAssertEqual(e?.message, "Removed by video moderation")
+        XCTAssertEqual(e?.retryable, false)
+    }
+
+    func testTheKickedReasonAndMessageAreKeptForEveryCloseCode() async throws {
+        // `room_closed` comes with close 4001: not an error of the participant, but the reason
+        // and the message are still there.
+        let t = try await connect()
+        t.push(["type": "kicked", "reason": "room_closed", "message": "The room was closed"])
+        t.serverClose(4001)
+        await events.wait("disconnected(room_closed,not_connected)")
+        XCTAssertEqual(disconnectError()?.reason, "room_closed")
+        XCTAssertEqual(disconnectError()?.message, "The room was closed")
+    }
+
+    func testAFreeAllowanceCloseCarriesItsReasonWithForbidden() async throws {
+        let t = try await connect()
+        t.push(["type": "kicked", "reason": "free_allowance_exhausted", "message": "The free allowance is used up"])
+        t.serverClose(4403)
+        await events.wait("disconnected(forbidden,forbidden)")
+        XCTAssertEqual(disconnectError()?.reason, "free_allowance_exhausted")
+        XCTAssertEqual(disconnectError()?.message, "The free allowance is used up")
+        XCTAssertEqual(server.transports.count, 1)
+    }
+
+    func testAKickWithoutAMessageStillNamesItsReason() async throws {
+        let t = try await connect()
+        t.push(["type": "kicked", "reason": "banned"])
+        t.serverClose(4000)
+        await events.wait("disconnected(kicked,forbidden)")
+        XCTAssertEqual(disconnectError()?.reason, "banned")
+        XCTAssertFalse(disconnectError()?.message.isEmpty ?? true)
+    }
+
+    func testARefusedRejoinWhoseCloseFrameIsNotSeenIsNotRetried() async throws {
+        // A fatal `forbidden` on a rejoin is final even when its close frame never arrives: the
+        // error alone implies 4403 (the Web and Android SDKs do the same).
+        let t = try await connect()
+        t.serverClose(1006)
+        await clock.fireWhenPending(.reconnectDelay)
+        let t2 = try await connection(1)
+        await waitUntil("join") { !t2.sent("join").isEmpty }
+        t2.push([
+            "type": "error", "replyTo": t2.sent("join")[0].id, "code": "forbidden",
+            "reason": "room_resolution_mismatch", "message": "the room is open with another maxResolution", "fatal": true,
+        ])
+        // No close frame: the engine stops waiting for it.
+        await clock.fireWhenPending(.closeWait)
+        await events.wait("disconnected(forbidden,forbidden)")
+        XCTAssertEqual(disconnectError()?.reason, "room_resolution_mismatch")
+        XCTAssertEqual(events.count("reconnecting"), 1)
+        XCTAssertEqual(server.transports.count, 2)
     }
 
     func testReplacedAndRoomClosedAreFinal() async throws {
@@ -1795,7 +1907,8 @@ final class EngineMiscTests: EngineTestCase {
     func testAnUnknownParticipantLeftReasonStillRemovesTheParticipant() async throws {
         let t = try await connect(options: EngineOptions(autoSubscribe: false), participants: [ben])
         t.push(["type": "participantLeft", "participantSid": "pa_ben", "reason": "abducted"])
-        await events.wait("participantLeft(user-7)")
+        // Passed through as the server sent it.
+        await events.wait("participantLeft(user-7,abducted)")
         XCTAssertEqual(events.count("trackUnpublished"), 2)
     }
 
@@ -1943,5 +2056,78 @@ final class EngineMiscTests: EngineTestCase {
         t.serverClose(1006)
         await events.wait("reconnecting")
         XCTAssertEqual(logs.lines, [])
+    }
+}
+
+// MARK: - Room limits, audio-only rooms, message permission
+
+final class EngineLimitsTests: EngineTestCase {
+    func testTheRoomLimitsAreExposedIncludingMaxResolution() async throws {
+        try await connect(maxResolution: "1080p")
+        let limits = await engine.currentLimits
+        XCTAssertEqual(limits.maxResolution, "1080p")
+        XCTAssertEqual(limits.maxMessageBytes, 65536)
+        XCTAssertEqual(limits.maxPublishTracks, 4)
+        XCTAssertEqual(limits.maxCameraBitrate, 1_500_000)
+        XCTAssertEqual(lastSession()?.limits, limits)
+    }
+
+    func testWithoutMaxResolutionTheRoomIs720p() async throws {
+        try await connect()
+        let limits = await engine.currentLimits
+        XCTAssertEqual(limits.maxResolution, "720p")
+        XCTAssertFalse(limits.isAudioOnly)
+    }
+
+    func testTheLimitsAreUpdatedOnAResume() async throws {
+        let t = try await connect(maxResolution: "1080p")
+        t.serverClose(1006)
+        await clock.fireWhenPending(.reconnectDelay)
+        try await completeJoin(1, resumed: true, maxCameraBitrate: 900_000, maxResolution: "720p")
+        await events.wait("reconnected(true)")
+        let limits = await engine.currentLimits
+        XCTAssertEqual(limits.maxResolution, "720p")
+        XCTAssertEqual(limits.maxCameraBitrate, 900_000)
+        XCTAssertEqual(lastSession()?.limits.maxResolution, "720p")
+        XCTAssertEqual(lastSession()?.resumed, true)
+    }
+
+    func testAnAudioOnlyRoomRefusesVideoBeforeCapturing() async throws {
+        let t = try await connect(maxResolution: "audio")
+        for source in [TrackSource.camera, .screen] {
+            do {
+                try await engine.preflightPublish(source: source, kind: .video)
+                XCTFail("\(source) was allowed in an audio-only room")
+            } catch let e as PurpleumeError {
+                XCTAssertEqual(e.code, .forbidden)
+            }
+        }
+        // A video track supplied by the application is refused too, and stopped when owned.
+        let (media, request) = camera()
+        let e = await publish(request).error()
+        XCTAssertEqual(e?.code, .forbidden)
+        XCTAssertTrue(media.isStopped)
+        XCTAssertEqual(t.sent("offer").count, 0)
+        // Audio is fine.
+        try await engine.preflightPublish(source: .microphone, kind: .audio)
+        let (_, mic) = microphone()
+        let pub = publish(mic)
+        try await answer(t, 0)
+        _ = try await pub.value()
+    }
+
+    func testCanSendMessagesNeedsJoinedData() async throws {
+        // No `joined.data`: messages are not offered for this session, whatever the grants say.
+        try await connect(grants: ["publish": true, "subscribe": true, "message": true])
+        XCTAssertEqual(lastSession()?.permissions.canSendMessages, false)
+    }
+
+    func testCanSendMessagesWithAnOffer() async throws {
+        try makeEngine()
+        let engine = self.engine!
+        let outcome = Outcome { try await engine.connect() }
+        try await completeJoin(0, data: ["ticket": "tk_1", "maxPayloadBytes": 4096])
+        _ = try await outcome.value()
+        XCTAssertEqual(lastSession()?.permissions.canSendMessages, true)
     }
 }

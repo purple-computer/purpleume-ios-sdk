@@ -143,13 +143,13 @@ final class CallModel: ObservableObject {
         switch event {
         case .participantJoined(let participant):
             note("\(participant.identity) joined")
-        case .participantLeft(let participant):
-            note("\(participant.identity) left")
+        case .participantLeft(let participant, let reason):
+            note("\(participant.identity) left (\(reason ?? "-"))")
         case .trackPaused(let participant, _, _):
             note("\(participant.identity): video paused (poor connection)")
         case .trackResumed(let participant, _, _):
             note("\(participant.identity): video resumed")
-        case .moderation(let participant, _, let state, let category, let action):
+        case .moderation(let participant, _, let state, let category, let action, _):
             note("moderation \(state.rawValue) (\(category.rawValue), \(action.rawValue)) for \(participant.identity)")
         case .trackModerationStatus(let participant, _, let moderation, let reason, _):
             note("moderation of \(participant.identity)'s video: \(moderation.rawValue) \(reason ?? "")")

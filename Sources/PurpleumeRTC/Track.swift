@@ -30,6 +30,9 @@ public final class Track: Identifiable {
     public private(set) var isWithheld = false
     /// True for the front camera's self-view, which is shown mirrored.
     private(set) var isMirrored = false
+    /// Told when a view starts (`true`) or stops (`false`) rendering this track. Set by the room
+    /// on remote video tracks, for adaptive stream.
+    var onViewChange: ((Track, VideoView, Bool) -> Void)?
 
     init(sid: String, kind: TrackKind, source: TrackSource, isLocal: Bool, mediaHandle: AnyObject) {
         self.sid = sid
@@ -64,11 +67,15 @@ public final class Track: Identifiable {
     // MARK: Called by VideoView and Room
 
     func register(_ view: VideoView) {
+        guard !views.contains(view) else { return }
         views.add(view)
+        onViewChange?(self, view, true)
     }
 
     func unregister(_ view: VideoView) {
+        guard views.contains(view) else { return }
         views.remove(view)
+        onViewChange?(self, view, false)
     }
 
     func setOverlays(blurred: Bool, withheld: Bool) {

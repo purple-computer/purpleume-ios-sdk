@@ -195,6 +195,25 @@ final class ScreenCapture: @unchecked Sendable {
     private let lock = NSLock()
     private var minIntervalNs: Int64 = 0
     private var lastTimestampNs: Int64 = 0
+    private var started = false
+    private var stopping = false
+    private var ended = false
+    private var sawRecording = false
+    private var watch: NSKeyValueObservation?
+    private var _onEnded: (@Sendable () -> Void)?
+
+    /// Called once when the capture stops without the SDK stopping it (O3 MB18).
+    var onEnded: (@Sendable () -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return _onEnded }
+        set { lock.lock(); _onEnded = newValue; lock.unlock() }
+    }
+
+    /// True once the capture stopped without the SDK stopping it.
+    var hasEnded: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return ended
+    }
 
     init() {
         let factory = WebRTCRuntime.factory
@@ -204,10 +223,65 @@ final class ScreenCapture: @unchecked Sendable {
         self.capturer = RTCVideoCapturer(delegate: source)
         self.source = source
         let track = factory.videoTrack(with: source, trackId: "screen-" + UUID().uuidString)
-        self.media = WebRTCLocalMedia(track: track, onStop: {
+        var stop: (() -> Void)?
+        self.media = WebRTCLocalMedia(track: track, onStop: { stop?() })
+        stop = { [weak self] in
+            self?.markStopping()
             // RPScreenRecorder: -stopCaptureWithHandler:
             RPScreenRecorder.shared().stopCapture(handler: { _ in })
-        })
+        }
+    }
+
+    deinit {
+        watch?.invalidate()
+    }
+
+    private func markStopping() {
+        lock.lock()
+        stopping = true
+        let w = watch
+        watch = nil
+        lock.unlock()
+        w?.invalidate()
+    }
+
+    private func markStarted() {
+        lock.lock()
+        started = true
+        lock.unlock()
+    }
+
+    private func keep(_ w: NSKeyValueObservation) {
+        lock.lock()
+        let drop = stopping
+        if !drop { watch = w }
+        lock.unlock()
+        if drop { w.invalidate() }
+    }
+
+    private func recordingChanged(_ recording: Bool) {
+        lock.lock()
+        let wasRecording = sawRecording
+        if recording { sawRecording = true }
+        lock.unlock()
+        if wasRecording && !recording { stoppedOutside() }
+    }
+
+    /// The capture stopped (an error in the sample handler, `isRecording` turning false) while
+    /// the SDK did not ask for it.
+    private func stoppedOutside() {
+        lock.lock()
+        guard started, !stopping, !ended else {
+            lock.unlock()
+            return
+        }
+        ended = true
+        let handler = _onEnded
+        let w = watch
+        watch = nil
+        lock.unlock()
+        w?.invalidate()
+        handler?()
     }
 
     /// Start capturing. Shows the system permission prompt. Returns the frame size sent.
@@ -238,7 +312,11 @@ final class ScreenCapture: @unchecked Sendable {
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
             // RPScreenRecorder: -startCaptureWithHandler:completionHandler:
             recorder.startCapture(handler: { [weak self] sampleBuffer, bufferType, error in
-                guard error == nil, bufferType == .video else { return }
+                if error != nil {
+                    self?.stoppedOutside()
+                    return
+                }
+                guard bufferType == .video else { return }
                 self?.deliver(sampleBuffer)
             }, completionHandler: { error in
                 if let error = error {
@@ -253,6 +331,14 @@ final class ScreenCapture: @unchecked Sendable {
                 }
             })
         }
+        markStarted()
+        // RPScreenRecorder.isRecording turns false when the user ends the capture from the status
+        // bar or Control Center, or the system ends it. Only a change from true to false counts,
+        // so that a release where in-app capture does not set the flag never takes a share down.
+        let w = recorder.observe(\.isRecording, options: [.initial, .new]) { [weak self] recorder, _ in
+            self?.recordingChanged(recorder.isRecording)
+        }
+        keep(w)
         return (outWidth, outHeight)
     }
 

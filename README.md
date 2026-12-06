@@ -19,12 +19,12 @@ The first published version supports the region `global`: a token for `global` c
 ## Install
 
 In Xcode: *File > Add Package Dependencies...*, enter
-`https://github.com/purple-computer/purpleume-ios-sdk` and choose *Exact Version* `0.1.0-beta.2`.
+`https://github.com/purple-computer/purpleume-ios-sdk` and choose *Exact Version* `0.1.0-beta.3`.
 Or in `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/purple-computer/purpleume-ios-sdk", exact: "0.1.0-beta.2"),
+    .package(url: "https://github.com/purple-computer/purpleume-ios-sdk", exact: "0.1.0-beta.3"),
 ],
 targets: [
     .target(name: "MyApp", dependencies: [
@@ -113,10 +113,12 @@ Remote audio needs no view: it plays as soon as its track is subscribed.
 | `reconnect: false` | `ConnectOptions.reconnect = nil` |
 | `AbortSignal` | cancel the task that awaits `Room.connect` |
 | `listRegions()`, `measureRtt(...)` | free functions with the same names |
+| `{ messages: true }`, `room.sendMessage(payload, {topic, to})` | `ConnectOptions.messages`, `room.sendMessage(_:topic:to:)` |
+| `room.on("message", fn)` | `for await message in room.messages`: a stream of its own |
 
 iOS-only: `localParticipant.switchCamera()`, `room.audio` (speaker / receiver / Bluetooth),
 the events `audioRouteChanged` and `audioInterruption`. Web-only: `playbackBlocked`,
-`trackRestarted`, `trackEnded`, `devicesChanged`, adaptive stream.
+`trackRestarted`, `trackEnded`, `devicesChanged`.
 
 ## Camera
 
@@ -153,6 +155,33 @@ publication.paused               // true while the server holds the video back (
 videoView.onVideoSizeChange = { size in ... }   // the resolution changes while it plays
 ```
 
+### Adaptive stream
+
+Since `0.1.0-beta.3`. Let the layout choose what is received, as in the Web and Android SDKs. Off
+by default:
+
+```swift
+let room = try await Room.connect(token: token, options: ConnectOptions(adaptiveStream: AdaptiveStreamOptions()))
+// or later, with your own thresholds:
+let adaptive = room.autoPrioritizeVisible(AdaptiveStreamOptions(lowMaxHeight: 240, mediumMaxHeight: 480))
+adaptive.stop()
+```
+
+For every remote video track shown in a `VideoView` (`TrackVideoView` included), the SDK checks
+its views about ten times a second and
+
+- puts tracks with a view on screen ahead of those scrolled away or hidden, within the same
+  `setPriority` value;
+- requests `.low` while no view is visible or the tallest visible one is at most `lowMaxHeight`
+  physical pixels high, `.medium` up to `mediumMaxHeight`, and no cap above that.
+
+A view counts as visible when at least `visibleRatio` (0.1) of it is left after clipping by its
+parents (scroll views included) and the window, it and its parents are not hidden, and the app is
+not in the background. Heights are points times the screen scale. Changes are collected for
+`debounceMs` (200 ms). Your own `setQuality` stays the upper bound; tracks you render without a
+`VideoView` are left alone. Calling `autoPrioritizeVisible` again replaces the previous run, and
+it ends when the room disconnects. Dropping the returned object does not stop it.
+
 ## Screen share
 
 ```swift
@@ -164,6 +193,9 @@ try await room.localParticipant.unpublish(source: .screen)
 **this app only**, and only while the app is in the foreground. Sharing the whole device (other
 apps, the home screen) needs a Broadcast Upload Extension with its own process and an app group;
 that is the next step and not part of this version.
+
+When the capture ends outside the app (the user stops it from the status bar or Control Center,
+or the system ends it), the SDK unpublishes the screen share, as on Android: `trackUnpublished`.
 
 ## Audio
 
@@ -178,6 +210,9 @@ room.audio.availableOutputs
 ```
 
 Using CallKit or managing the session yourself: `ConnectOptions(audio: AudioOptions(manageSession: false))`.
+
+With several rooms at once, the session is configured by the first room that connects (with its
+`AudioOptions`) and deactivated only when the last one disconnects.
 
 ### Background
 
@@ -198,8 +233,37 @@ Handled by the SDK; the room stays the same object.
 | Connected through an edge, the room moves to the other core | Nothing: the edge follows the room and keeps the connection | none |
 | Connected to a core directly (only while no edge answered) and that connection is lost | Chooses again (normally an edge, the lost core left out) and joins afresh | `reconnected(resumed: false)`; `room.connectionInfo` changes |
 | While the socket was down the server muted or unmuted one of your tracks, or one stopped being analysed / is analysed again | On a resume, takes the state of your own tracks from the server's reply. Your own mute always stands (it is sent again if the server missed it): a reconnect never unmutes you | `trackMuted`, `trackModerationStatus` for your own publications, before `reconnected`; previews get the blur or placeholder |
-| Token expired or rejected | Asks `tokenProvider` for a new one | none; without a provider the room ends with `unauthorized` |
+| Token expired or rejected | Asks `tokenProvider` for a new one, waiting at most 10 s for it | none; without a provider, or when the provider fails or does not answer for a rejected token, the room ends with `unauthorized` |
 | Kicked, room closed, replaced, banned | Nothing: these are final | `disconnected(reason:error:)` |
+
+## Messages
+
+Since `0.1.0-beta.3`.
+
+Small text messages between the participants of a room. They use a WebSocket of their own, which is
+only opened when you ask for it. Whatever happens to it, the call goes on.
+
+```swift
+let room = try await Room.connect(token: token, options: ConnectOptions(messages: true))
+
+Task {
+    for await message in room.messages where message.topic == "chat" {
+        show(message.from?.identity, message.payload)   // from == nil: sent by your server
+    }
+}
+
+try await room.sendMessage("hello", topic: "chat")               // everyone else
+try await room.sendMessage("psst", topic: "chat", to: ["bob"])   // up to 16 identities
+```
+
+- A payload is 1 to 4096 bytes of UTF-8. Messages are not stored: they reach whoever has messages
+  open at that moment.
+- `room.messagesState` is `@Published`. `Room.connect` does not wait for it: send when it is `.open`.
+  After `.connecting` it may be `.open` again with messages missed in between; `sendMessage` throws
+  `notConnected` meanwhile.
+- `room.messages` starts when you read it. It is separate from `room.events` and the delegate, and
+  bounded: for a slow consumer the newest 256 messages are kept. `room.events` is bounded the same
+  way (256 per consumer, and before the first one); when events are dropped a warning is logged once.
 
 ## Moderation
 
@@ -227,6 +291,34 @@ server names: `publish_tracks`, `subscribe_tracks` (a refused publish or subscri
 server names none, a refused publish or subscribe reports `publish_tracks` / `subscribe_tracks`,
 a refused connect has `limit == nil`, and a `limitExceeded` not tied to a call reports `"unknown"`.
 
+### Room limits and audio-only rooms
+
+Since `0.1.0-beta.3`.
+
+`room.limits` (`@Published`, read-only) is what the server stated when the room was joined, and
+is updated after every resume and rejoin: `maxResolution` (`"audio"`, `"720p"`, `"1080p"`,
+`"2160p"`; `"720p"` when the server does not say), `maxMessageBytes`, `maxPublishTracks`,
+`maxSubscribeTracks`, `maxParticipants`, `maxCameraBitrate`, `maxScreenBitrate`.
+
+In an audio-only room (`room.limits.isAudioOnly`, the token's `maxResolution` is `"audio"`)
+`publishCamera`, `publishScreen` and publishing any other video track fail with `forbidden`
+before the camera or the screen capture starts. The microphone works as usual.
+
+## Events and errors added after 0.1.0-beta.2
+
+Since `0.1.0-beta.3`. Two event cases gained a value; a `switch` that binds every value needs
+one more pattern.
+
+| What | Where |
+| --- | --- |
+| Why someone left: `"left"`, `"kicked"`, `"banned"`, `"replaced"`, `"timeout"`, `"room_closed"`, `"account_suspended"`, `"moderation"`, `"server_restart"`, `"free_allowance_exhausted"` or a later value (treat unknown values like `"left"`); `nil` when the SDK found the participant gone after a reconnect | `RoomEvent.participantLeft(participant:reason:)` |
+| The id of the moderation incident (as in webhooks and the REST API), when the server gave one | `RoomEvent.moderation(..., incidentId:)` |
+| Why you were removed: after a `kicked` from the server, the error of `disconnected` carries its `reason` (`"kicked"`, `"banned"`, `"moderation"`, `"room_closed"`, `"free_allowance_exhausted"`, ...) and its message, whatever the close code. Code `forbidden` for a kick and for `free_allowance_exhausted`, `accountSuspended` for `account_suspended`, `notConnected` for a closed room or a replaced session | `disconnected(reason:error:)`, `error.reason`, `error.message` |
+| The error code exactly as the server sent it. A code this SDK version does not list is `code == .unknown`, with the original string here | `PurpleumeError.serverCode` |
+| A join refused with a fatal `forbidden` (`plan_resolution_limit`, `room_resolution_mismatch`, `moderation_unavailable_in_region`) is final also when its close frame is lost; before, a reconnect retried it | `disconnected(reason: .forbidden, ...)` |
+| `localParticipant.permissions.canSendMessages` is true only when the server offers messages for the session and the token does not forbid sending (as in the Go SDK) | `ParticipantPermissions.canSendMessages` |
+| With an `rtcUrl` whose path does not end in `/rtc` (a proxy path), messages connect to `<path>/data` instead of `/data` on the host root (as in the Go SDK) | `ConnectOptions.messages` |
+
 ## Regions and latency
 
 ```swift
@@ -237,8 +329,8 @@ print(result.rttMs, result.jitterMs)
 
 ## Logging
 
-`ConnectOptions.logLevel` (default `.warn`) and `logSink`. Connection tokens, resume tokens, SDP
-and TURN credentials are never logged at any level: messages pass through a redactor, and
+`ConnectOptions.logLevel` (default `.warn`) and `logSink`. Connection tokens, resume tokens, SDP,
+TURN credentials and the content of messages are never logged at any level: messages pass through a redactor, and
 signaling frames are never printed.
 
 ## Layout

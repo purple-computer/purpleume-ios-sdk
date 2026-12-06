@@ -1,7 +1,7 @@
 import Foundation
 
 /// Version reported in `join.client.version`.
-public let purpleumeSDKVersion = "0.1.0-beta.2"
+public let purpleumeSDKVersion = "0.1.0-beta.3"
 
 /// Region id, normally `"global"` (purpleUme places the room).
 public typealias RegionId = String
@@ -211,24 +211,103 @@ public struct ParticipantPermissions: Equatable, Sendable {
     public let canPublish: Bool
     public let canSubscribe: Bool
     public let sources: [TrackSource]
+    /// May send messages (`Room.sendMessage`): the server offers messages for this session
+    /// (`joined.data`) and the token does not forbid sending (`grants.message`).
+    public let canSendMessages: Bool
 
-    public init(canPublish: Bool, canSubscribe: Bool, sources: [TrackSource]) {
+    public init(canPublish: Bool, canSubscribe: Bool, sources: [TrackSource], canSendMessages: Bool = true) {
         self.canPublish = canPublish
         self.canSubscribe = canSubscribe
         self.sources = sources
+        self.canSendMessages = canSendMessages
+    }
+}
+
+/// The limits of the room and of this session, as the server stated them in the latest `joined`
+/// (`joined.limits`, protocol section 3.3). Read-only; updated on every resume and rejoin. A
+/// value is `nil` when the server did not state it.
+public struct RoomLimits: Equatable, Sendable {
+    /// Room class values of `maxResolution`.
+    public static let audioOnly = "audio"
+    public static let defaultResolution = "720p"
+
+    /// Tracks this participant may publish at once.
+    public let maxPublishTracks: Int?
+    /// Tracks this participant may receive at once.
+    public let maxSubscribeTracks: Int?
+    /// Participants the room takes.
+    public let maxParticipants: Int?
+    /// Bitrate cap of a camera track, bits per second (0 in an audio-only room).
+    public let maxCameraBitrate: Int?
+    /// Bitrate cap of a screen share, bits per second (0 in an audio-only room).
+    public let maxScreenBitrate: Int?
+    /// Largest signaling message the server accepts, bytes.
+    public let maxMessageBytes: Int?
+    /// The room's maximum resolution (the class it was opened with, from the token's
+    /// `maxResolution`): `"audio"`, `"720p"`, `"1080p"` or `"2160p"`; `"720p"` when the server
+    /// did not say. Open-ended: treat unknown values as opaque. In an `"audio"` room video
+    /// cannot be published.
+    public let maxResolution: String
+
+    /// True in an audio-only room (`maxResolution == "audio"`): publishing video fails with
+    /// `forbidden`.
+    public var isAudioOnly: Bool { maxResolution == RoomLimits.audioOnly }
+
+    public init(
+        maxPublishTracks: Int? = nil,
+        maxSubscribeTracks: Int? = nil,
+        maxParticipants: Int? = nil,
+        maxCameraBitrate: Int? = nil,
+        maxScreenBitrate: Int? = nil,
+        maxMessageBytes: Int? = nil,
+        maxResolution: String = RoomLimits.defaultResolution
+    ) {
+        self.maxPublishTracks = maxPublishTracks
+        self.maxSubscribeTracks = maxSubscribeTracks
+        self.maxParticipants = maxParticipants
+        self.maxCameraBitrate = maxCameraBitrate
+        self.maxScreenBitrate = maxScreenBitrate
+        self.maxMessageBytes = maxMessageBytes
+        self.maxResolution = maxResolution
+    }
+
+    public init(_ wire: WireLimits) {
+        self.init(
+            maxPublishTracks: wire.maxPublishTracks,
+            maxSubscribeTracks: wire.maxSubscribeTracks,
+            maxParticipants: wire.maxParticipants,
+            maxCameraBitrate: wire.maxCameraBitrate,
+            maxScreenBitrate: wire.maxScreenBitrate,
+            maxMessageBytes: wire.maxMessageBytes,
+            maxResolution: (wire.maxResolution?.isEmpty == false) ? wire.maxResolution! : RoomLimits.defaultResolution)
     }
 }
 
 /// Automatic reconnection policy. Delays grow exponentially with jitter.
 public struct ReconnectPolicy: Equatable, Sendable {
-    /// Attempts before giving up with `reconnect_failed`. Default 10.
+    /// Attempts before giving up with `reconnect_failed`. Default 10. At the default the SDK also
+    /// goes on after the tenth attempt until a minute after the server's resume window, counted
+    /// from the drop, as the Web SDK does when `maxAttempts` is not set: a network that takes a
+    /// while to come back still ends in a resumed or a new session. Any other value stops exactly there.
     public var maxAttempts: Int
+
+    /// `maxAttempts` by default.
+    public static let defaultMaxAttempts = 10
+    /// How long the default policy goes on after the resume window has ended.
+    static let pastWindowMs: Double = 60_000
+
+    /// Whether attempt `attempt` (1-based) is past the policy (see `maxAttempts`).
+    func exhausted(attempt: Int, elapsedMs: Double, resumeWindowMs: Int) -> Bool {
+        if attempt <= maxAttempts { return false }
+        if maxAttempts != Self.defaultMaxAttempts { return true }
+        return elapsedMs >= Double(resumeWindowMs) + Self.pastWindowMs
+    }
     /// Delay before the first attempt. Default 300.
     public var initialDelayMs: Int
     /// Upper bound for the delay between attempts. Default 5000.
     public var maxDelayMs: Int
 
-    public init(maxAttempts: Int = 10, initialDelayMs: Int = 300, maxDelayMs: Int = 5000) {
+    public init(maxAttempts: Int = ReconnectPolicy.defaultMaxAttempts, initialDelayMs: Int = 300, maxDelayMs: Int = 5000) {
         self.maxAttempts = max(0, maxAttempts)
         self.initialDelayMs = max(0, initialDelayMs)
         self.maxDelayMs = max(max(0, maxDelayMs), max(0, initialDelayMs))

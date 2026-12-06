@@ -99,7 +99,9 @@ public enum ClosePolicy {
         switch code {
         case "invalid_request": return 4400
         case "unauthorized", "token_expired", "region_mismatch": return 4401
-        case "account_suspended", "banned", "limit_exceeded": return 4403
+        // Only fatal errors come here; a fatal `forbidden` is a refused join (for example
+        // `moderation_unavailable_in_region` or `plan_resolution_limit`): never retried.
+        case "forbidden", "account_suspended", "banned", "limit_exceeded": return 4403
         case "rate_limited": return 4429
         case "region_at_capacity": return 4503
         default: return 1011

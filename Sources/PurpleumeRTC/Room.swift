@@ -35,7 +35,8 @@ public final class Room: ObservableObject {
             tokenProvider: options.tokenProvider,
             platform: Device.platform,
             edge: options.edge,
-            apiUrl: options.apiUrl)
+            apiUrl: options.apiUrl,
+            messages: options.messages)
         let dependencies = EngineDependencies(
             makeTransport: { URLSessionWebSocketTransport() },
             makePeer: { try WebRTCRuntime.makePeer(iceServers: $0) },
@@ -68,8 +69,10 @@ public final class Room: ObservableObject {
         // the model without being announced.
         room.quietThrough = cursor
         room.startPump()
+        room.startMessages()
         await room.waitApplied(cursor)
         room.startPlatformObservers()
+        if let adaptive = options.adaptiveStream { room.autoPrioritizeVisible(adaptive) }
         return room
     }
 
@@ -92,6 +95,13 @@ public final class Room: ObservableObject {
     /// Latest moderation availability for this room, including where frames are analysed
     /// (`processedIn`).
     @Published public private(set) var moderationStatus = ModerationStatus(available: true, failMode: .open)
+    /// The room's limits as the server stated them (`joined.limits`): the room's
+    /// `maxResolution` (`"audio"` means no video can be published), bitrate caps, track and
+    /// participant limits, `maxMessageBytes`. Updated after every resume and rejoin.
+    @Published public private(set) var limits = RoomLimits()
+    /// Whether messages can be sent and received right now (`ConnectOptions.messages`). From
+    /// `connecting` back to `open` means that messages may have been missed in between.
+    @Published public private(set) var messagesState: MessagesState
     /// You.
     public let localParticipant = LocalParticipant()
     /// Call audio routing (speaker, receiver, Bluetooth).
@@ -116,18 +126,25 @@ public final class Room: ObservableObject {
     private var subscribers: [UUID: AsyncStream<RoomEvent>.Continuation] = [:]
     private var backlog: [RoomEvent] = []
     private var hasConsumer = false
+    private var messageSubscribers: [UUID: AsyncStream<RoomMessage>.Continuation] = [:]
+    private let dropWarning: EventDropWarning
 
     private var cameraCapture: CameraCapture?
+    /// Sources whose `publish*` is in progress (O3 MB10).
+    private var publishing = PublishClaims()
     private var screenCapture: ScreenCapture?
     private var cameraMutedForBackground = false
     private var observers: [NSObjectProtocol] = []
     private let network = NetworkMonitor()
+    private var adaptive: AdaptiveStream?
 
     private init(engine: RoomEngine, options: ConnectOptions, logger: PurpleumeLogger, audio: AudioSessionController, connection: ConnectionInfo) {
         self.engine = engine
         self.connectionInfo = connection
         self.options = options
+        self.messagesState = options.messages ? .connecting : .off
         self.logger = logger
+        self.dropWarning = EventDropWarning(logger: logger)
         self.audio = audio
         localParticipant.room = self
     }
@@ -142,6 +159,8 @@ public final class Room: ObservableObject {
 
     /// The room's events from now on, in order. Each access returns a new stream; the first
     /// consumer (stream or delegate) also receives what happened since `connect` returned.
+    /// At most 256 are buffered for a consumer that does not keep up, and before the first
+    /// consumer; then the oldest are dropped, and a warning is logged once.
     ///
     /// ```swift
     /// for await event in room.events {
@@ -155,7 +174,9 @@ public final class Room: ObservableObject {
     public var events: AsyncStream<RoomEvent> {
         let id = UUID()
         var captured: AsyncStream<RoomEvent>.Continuation!
-        let stream = AsyncStream<RoomEvent>(bufferingPolicy: .unbounded) { captured = $0 }
+        // Bounded like Android's (O3 MB9): a consumer that stops reading loses the oldest
+        // events, with one warning, instead of growing the buffer for ever.
+        let stream = AsyncStream<RoomEvent>(bufferingPolicy: .bufferingNewest(EventDropWarning.buffered)) { captured = $0 }
         let continuation: AsyncStream<RoomEvent>.Continuation = captured
         continuation.onTermination = { [weak self] _ in
             Task { @MainActor in self?.subscribers[id] = nil }
@@ -168,7 +189,7 @@ public final class Room: ObservableObject {
         hasConsumer = true
         let pending = backlog
         backlog = []
-        for event in pending { continuation.yield(event) }
+        for event in pending { dropWarning.yield(event, to: continuation) }
         if pumpFinished { finishSubscribers() }
         return stream
     }
@@ -187,10 +208,13 @@ public final class Room: ObservableObject {
             // Nobody listens yet (the app is between `connect` returning and its first
             // `for await`): keep a bounded backlog for the first consumer.
             backlog.append(event)
-            if backlog.count > 512 { backlog.removeFirst(backlog.count - 512) }
+            if backlog.count > EventDropWarning.buffered {
+                backlog.removeFirst(backlog.count - EventDropWarning.buffered)
+                dropWarning.dropped()
+            }
             return
         }
-        for continuation in subscribers.values { continuation.yield(event) }
+        for continuation in subscribers.values { dropWarning.yield(event, to: continuation) }
         delegate?.room(self, didReceive: event)
     }
 
@@ -224,6 +248,75 @@ public final class Room: ObservableObject {
         await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
             appliedWaiters.append((seq, c))
         }
+    }
+
+    // MARK: Messages
+
+    /// Messages that arrive (`ConnectOptions.messages`), from now on. Each access returns a new
+    /// stream; it ends with the room. Apart from `events`, so that a busy chat cannot hold those
+    /// up: at most 256 are buffered for a slow consumer, then the oldest are dropped.
+    ///
+    /// ```swift
+    /// for await message in room.messages where message.topic == "chat" {
+    ///     show(message.from?.identity, message.payload)
+    /// }
+    /// ```
+    public var messages: AsyncStream<RoomMessage> {
+        let id = UUID()
+        var captured: AsyncStream<RoomMessage>.Continuation!
+        let stream = AsyncStream<RoomMessage>(bufferingPolicy: .bufferingNewest(MessageConnection.bufferedMessages)) { captured = $0 }
+        let continuation: AsyncStream<RoomMessage>.Continuation = captured
+        if state == .disconnected {
+            continuation.finish()
+            return stream
+        }
+        continuation.onTermination = { [weak self] _ in
+            Task { @MainActor in self?.messageSubscribers[id] = nil }
+        }
+        messageSubscribers[id] = continuation
+        return stream
+    }
+
+    /// Send a small text message to everyone else in the room, or to the identities in `to` (up
+    /// to 16). Returns when the server has accepted it. Messages are not stored: they reach
+    /// whoever has messages open at that moment. After `timeout` or `connectionFailed` it may
+    /// have been delivered all the same.
+    ///
+    /// - Parameter payload: 1 to 4096 bytes of UTF-8.
+    /// - Parameter topic: Tells kinds of messages apart, for example `"chat"`: 1 to 64 letters,
+    ///   digits or `_ . : -`.
+    /// - Throws: `PurpleumeError` `notConnected` (see `messagesState`), `invalidRequest`,
+    ///   `forbidden` (the token does not allow it), `notFound` (none of `to` is in the room),
+    ///   `rateLimited`, `timeout`, `connectionFailed`.
+    @discardableResult
+    public func sendMessage(_ payload: String, topic: String? = nil, to: [String]? = nil) async throws -> SentMessage {
+        try await engine.sendMessage(payload, topic: topic, to: to)
+    }
+
+    private func startMessages() {
+        guard let connection = engine.messages else { return }
+        let states = connection.states
+        Task { [weak self] in
+            for await next in states {
+                guard let room = self, room.state != .disconnected else { return }
+                room.messagesState = next
+            }
+        }
+        let incoming = connection.messages
+        Task { [weak self] in
+            for await m in incoming {
+                guard let room = self, room.state != .disconnected else { return }
+                let sender = m.from.flatMap { from in room.remoteParticipants.values.first { $0.sid == from.sid } }
+                let message = RoomMessage(payload: m.payload, topic: m.topic, from: m.from, participant: sender, sentAt: m.sentAt)
+                for continuation in room.messageSubscribers.values { continuation.yield(message) }
+            }
+        }
+    }
+
+    private func endMessages() {
+        messagesState = .off
+        for continuation in messageSubscribers.values { continuation.finish() }
+        messageSubscribers.removeAll()
     }
 
     // MARK: Applying engine events to the model
@@ -284,6 +377,7 @@ public final class Room: ObservableObject {
             region = info.region
             connectionInfo = info.connection
             moderationStatus = info.moderation
+            limits = info.limits
             videoModerationEnabled = info.videoModerationEnabled
             refreshVideoModerated()
 
@@ -298,9 +392,9 @@ public final class Room: ObservableObject {
             p.name = info.name
             p.metadata = info.metadata
 
-        case .participantLeft(let identity):
+        case .participantLeft(let identity, let reason):
             guard let p = remoteParticipants.removeValue(forKey: identity) else { break }
-            tell(.participantLeft(participant: p))
+            tell(.participantLeft(participant: p, reason: reason))
 
         case .localTrackPublished(let info, let media):
             let pub = LocalTrackPublication(info)
@@ -333,6 +427,12 @@ public final class Room: ObservableObject {
         case .trackSubscribed(let identity, let trackSid, let media):
             guard let p = remoteParticipants[identity], let pub = p.publications[trackSid] else { break }
             let track = Track(sid: trackSid, kind: pub.kind, source: pub.source, isLocal: false, mediaHandle: media)
+            if track.kind == .video {
+                track.onViewChange = { [weak self] track, view, added in
+                    guard let run = self?.adaptive else { return }
+                    if added { run.watch(view, of: track) } else { run.unwatch(view) }
+                }
+            }
             pub.track = track
             pub.subscribed = true
             refreshOverlays(pub)
@@ -351,13 +451,13 @@ public final class Room: ObservableObject {
             pub.muted = muted
             tell(.trackMuted(participant: p, publication: pub, muted: muted))
 
-        case .moderation(let identity, let trackSid, let moderationState, let category, let action, _):
+        case .moderation(let identity, let trackSid, let moderationState, let category, let action, let incidentId):
             guard let p = participant(identity), let pub = publication(identity, trackSid) else { break }
             pub.moderation = moderationState == .flagged ? .flagged : .clear
             pub.moderationAction = moderationState == .flagged ? action : nil
             pub.trackFailMode = nil
             refreshOverlays(pub)
-            tell(.moderation(participant: p, publication: pub, state: moderationState, category: category, action: action))
+            tell(.moderation(participant: p, publication: pub, state: moderationState, category: category, action: action, incidentId: incidentId))
 
         case .publicationModeration(let identity, let trackSid, let moderationState, let action):
             guard let pub = publication(identity, trackSid) else { break }
@@ -402,10 +502,12 @@ public final class Room: ObservableObject {
             tell(.reconnecting(attempt: attempt, delayMs: delayMs))
 
         case .reconnected(let resumed):
+            adaptive?.resend()
             tell(.reconnected(resumed: resumed))
 
         case .disconnected(let reason, let error):
             tearDownPlatform()
+            endMessages()
             for pub in allPublications() { pub.track?.detach() }
             tell(.disconnected(reason: reason, error: error))
 
@@ -426,6 +528,52 @@ public final class Room: ObservableObject {
             appliedWaiters.removeAll { $0.seq <= appliedSeq }
             for waiter in ready { waiter.continuation.resume() }
         }
+    }
+
+    // MARK: Adaptive stream
+
+    /// Let the layout decide what is received (adaptive stream, as in the Web and Android SDKs).
+    /// For every remote video track shown in a `VideoView`, the SDK watches its views and
+    ///
+    /// - puts tracks with a view on screen ahead of those scrolled away or hidden, within the
+    ///   same `setPriority` value;
+    /// - requests `low` while no view is visible or the tallest visible one is at most
+    ///   `lowMaxHeight` physical pixels high, `medium` up to `mediumMaxHeight`, and no cap above.
+    ///
+    /// Changes are collected for `debounceMs`. Your own `setQuality` stays the upper bound, and
+    /// tracks you render without a `VideoView` are left alone. Calling it again replaces the
+    /// previous run; it stops with `AdaptiveStream.stop()` or when the room disconnects.
+    @discardableResult
+    public func autoPrioritizeVisible(_ options: AdaptiveStreamOptions = AdaptiveStreamOptions()) -> AdaptiveStream {
+        let engine = self.engine
+        let controller = AdaptiveController(options: options, scheduler: SystemScheduler()) { states in
+            await engine.setAdaptive(states)
+        }
+        let run = AdaptiveStream(room: self, options: options, controller: controller, watcher: UIKitViewWatcher.shared)
+        let previous = adaptive
+        if state == .disconnected {
+            Task { await run.shutdown() }
+            return run
+        }
+        adaptive = run
+        Task { @MainActor [weak self] in
+            // The previous run gives its tracks back first, so that its last word cannot
+            // overwrite the new run's first.
+            await previous?.shutdown()
+            guard let self = self, self.adaptive === run else { return }
+            for participant in self.remoteParticipants.values {
+                for pub in participant.publications.values {
+                    guard let track = pub.track, track.kind == .video else { continue }
+                    for view in track.attachedViews { run.watch(view, of: track) }
+                }
+            }
+        }
+        return run
+    }
+
+    func stopAdaptive(_ run: AdaptiveStream) {
+        if adaptive === run { adaptive = nil }
+        Task { await run.shutdown() }
     }
 
     // MARK: Stats and disconnect
@@ -475,6 +623,10 @@ public final class Room: ObservableObject {
         try await rethrow {
             // Fail before the camera starts when the room cannot take the publication.
             try await engine.preflightPublish(source: .camera, kind: .video)
+            // A second call while the first is still starting is refused here, before it can
+            // start a capture of its own and, failing, clear the first one's (O3 MB10).
+            try publishing.claim(.camera, kind: .video)
+            defer { publishing.release(.camera) }
             guard await CaptureAuthorization.request(.video) else {
                 throw PurpleumeError(.devicePermissionDenied, "permission to use the camera was denied")
             }
@@ -498,6 +650,8 @@ public final class Room: ObservableObject {
     func publishMicrophone(_ microphoneOptions: MicrophoneOptions) async throws -> LocalTrackPublication {
         try await rethrow {
             try await engine.preflightPublish(source: .microphone, kind: .audio)
+            try publishing.claim(.microphone, kind: .audio)
+            defer { publishing.release(.microphone) }
             guard await CaptureAuthorization.request(.audio) else {
                 throw PurpleumeError(.devicePermissionDenied, "permission to use the microphone was denied")
             }
@@ -512,15 +666,26 @@ public final class Room: ObservableObject {
     func publishScreen(_ screenOptions: ScreenOptions) async throws -> LocalTrackPublication {
         try await rethrow {
             try await engine.preflightPublish(source: .screen, kind: .video)
+            try publishing.claim(.screen, kind: .video)
+            defer { publishing.release(.screen) }
             let capture = ScreenCapture()
             let screen = Device.screenPixelSize
             let size = try await capture.start(fps: screenOptions.frameRate, screenWidth: screen.width, screenHeight: screen.height)
             screenCapture = capture
+            capture.onEnded = { [weak self, weak capture] in
+                Task { @MainActor in
+                    guard let self = self, let capture = capture else { return }
+                    await self.screenCaptureEnded(capture)
+                }
+            }
             do {
                 // Never simulcast: the server refuses it for a screen share.
-                return try await finishPublish(PublishRequest(
+                let pub = try await finishPublish(PublishRequest(
                     media: capture.media, source: .screen, owned: true, maxBitrate: screenOptions.maxBitrate,
                     width: size.width, height: size.height, simulcast: false))
+                // Stopped while the publication was being set up: take it down now.
+                if capture.hasEnded { Task { await screenCaptureEnded(capture) } }
+                return pub
             } catch {
                 if screenCapture === capture { screenCapture = nil }
                 throw error
@@ -535,6 +700,16 @@ public final class Room: ObservableObject {
                 media: media, source: source, owned: false, maxBitrate: trackOptions.maxBitrate,
                 width: trackOptions.width, height: trackOptions.height, simulcast: trackOptions.simulcast))
         }
+    }
+
+    /// ReplayKit stopped by itself (the user ended it from the status bar or Control Center, a
+    /// phone call, the system): take the publication down, as on Android, rather than leave a
+    /// frozen picture published (O3 MB18).
+    private func screenCaptureEnded(_ capture: ScreenCapture) async {
+        guard screenCapture === capture, state != .disconnected,
+              localParticipant.getPublication(.screen) != nil else { return }
+        logger.info("screen capture stopped outside the app: unpublishing the screen share")
+        try? await unpublish(.source(.screen), source: .screen)
     }
 
     func unpublish(_ target: PublicationTarget, source: TrackSource) async throws {
@@ -618,6 +793,10 @@ public final class Room: ObservableObject {
     }
 
     private func tearDownPlatform() {
+        if let run = adaptive {
+            adaptive = nil
+            Task { await run.shutdown() }
+        }
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
         observers.removeAll()
         network.stop()

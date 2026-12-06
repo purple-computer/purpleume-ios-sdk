@@ -8,6 +8,7 @@ import Foundation
 /// - `connectionFailed`: the server could not be reached or media could not be established.
 /// - `timeout`: an operation did not complete in time.
 /// - `notConnected`: the call needs a connected room.
+/// - `notFound`: nobody a message was addressed to is in the room (`Room.sendMessage`).
 /// - `devicePermissionDenied` / `deviceNotFound` / `deviceInUse`: capture failed.
 /// - `aborted`: cancelled through task cancellation or by `disconnect()`.
 public enum PurpleumeErrorCode: String, Sendable, CaseIterable {
@@ -24,6 +25,7 @@ public enum PurpleumeErrorCode: String, Sendable, CaseIterable {
     case connectionFailed = "connection_failed"
     case timeout
     case notConnected = "not_connected"
+    case notFound = "not_found"
     case devicePermissionDenied = "device_permission_denied"
     case deviceNotFound = "device_not_found"
     case deviceInUse = "device_in_use"
@@ -44,8 +46,18 @@ public struct PurpleumeError: Error, Sendable, CustomStringConvertible, Localize
     public let retryAfterMs: Int?
     /// Description of the underlying error, if any (already redacted).
     public let underlying: String?
-    /// Server-provided refinement of `code`, when there is one. Today only
-    /// `"moderation_unavailable_in_region"` (with `forbidden` on a refused join). Open-ended.
+    /// Server-provided refinement of `code`, when there is one (`error.reason`, protocol
+    /// section 5.3). Open-ended: treat unknown values as opaque. Today:
+    /// - with `forbidden` on a refused join: `"moderation_unavailable_in_region"` (the project
+    ///   requires moderated video and this region cannot analyse it), `"plan_resolution_limit"`
+    ///   (the token's `maxResolution` is above the project's plan) or
+    ///   `"room_resolution_mismatch"` (the room is open with another `maxResolution`);
+    /// - with `regionAtCapacity`: `"home_unreachable"` (the node cannot reach the core that holds
+    ///   the room), `"draining"` (the node is draining) or `"token_in_use"` (the session this
+    ///   token opened is still connected through another endpoint);
+    /// - on the error of `disconnected` after a `kicked` message: its `reason` (`"kicked"`,
+    ///   `"banned"`, `"moderation"`, `"room_closed"`, `"replaced"`, `"account_suspended"`,
+    ///   `"free_allowance_exhausted"`).
     public let reason: String?
     /// Which limit was hit, when the server named it (`error.limit` / `rejected[].limit`,
     /// protocol section 5.3): `"publish_tracks"` / `"subscribe_tracks"` on a refused publish
@@ -53,6 +65,12 @@ public struct PurpleumeError: Error, Sendable, CustomStringConvertible, Localize
     /// a refused join, `"region_capacity"` with `regionAtCapacity`. Open-ended; `nil` when
     /// the server did not say.
     public let limit: String?
+    /// The error code exactly as the server sent it (`error.code`), for errors that came from
+    /// the server; `nil` for errors raised by the SDK itself. A code this SDK version does not
+    /// list becomes `code == .unknown` and is kept here unchanged, so you can still branch on
+    /// it. Wire-only codes folded into a public one (`token_expired` → `unauthorized`, ...) are
+    /// kept here too.
+    public let serverCode: String?
 
     private static let retryableCodes: Set<PurpleumeErrorCode> = [
         .rateLimited, .regionAtCapacity, .connectionFailed, .timeout, .deviceInUse, .internal,
@@ -65,10 +83,12 @@ public struct PurpleumeError: Error, Sendable, CustomStringConvertible, Localize
         retryAfterMs: Int? = nil,
         cause: Error? = nil,
         reason: String? = nil,
-        limit: String? = nil
+        limit: String? = nil,
+        serverCode: String? = nil
     ) {
         self.reason = reason
         self.limit = limit
+        self.serverCode = serverCode
         self.code = code
         self.message = message
         self.retryable = retryable ?? PurpleumeError.retryableCodes.contains(code)
@@ -113,12 +133,14 @@ public struct PurpleumeError: Error, Sendable, CustomStringConvertible, Localize
 
     /// Build the error for a signaling `error` message.
     public static func fromWire(code: String?, message: String?, retryAfter: Double?, reason: String? = nil, limit: String? = nil) -> PurpleumeError {
+        // An absent or empty code: the server gave none.
+        let code = (code?.isEmpty == false) ? code : nil
         let pub = publicCode(wire: code)
         let text = (message?.isEmpty == false) ? message! : "server error: \(code ?? "unknown")"
         let retryAfterMs: Int? = (retryAfter ?? 0) > 0 ? Int((retryAfter! * 1000).rounded()) : nil
         // A rejected token never becomes valid by itself; a new one is needed.
         let retryable: Bool? = pub == .unauthorized ? false : nil
-        return PurpleumeError(pub, text, retryable: retryable, retryAfterMs: retryAfterMs, reason: reason, limit: limit)
+        return PurpleumeError(pub, text, retryable: retryable, retryAfterMs: retryAfterMs, reason: reason, limit: limit, serverCode: code)
     }
 
     /// Public code implied by a WebSocket close code when no `error` message was seen.
