@@ -43,7 +43,9 @@ let package = Package(
             name: "PurpleumeCoreTests",
             dependencies: ["PurpleumeCore"],
             path: "Tests/PurpleumeCoreTests",
-            resources: [.copy("Fixtures")]
+            // Fixtures: examples of docs/protocol.md. Vectors: copies of shared test vectors
+            // (edge_placement_vectors.json from sdk/go/testdata).
+            resources: [.copy("Fixtures"), .copy("Vectors")]
         ),
     ]
 )

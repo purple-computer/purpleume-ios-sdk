@@ -980,21 +980,223 @@ final class EngineMuteModerationTests: EngineTestCase {
         XCTAssertEqual(t.sent("mute").count, 2)
     }
 
-    func testFollowsAServerMuteAndRevertsAnUnmuteTheServerRefuses() async throws {
+    private func serverMute(_ t: FakeTransport, _ sid: String, _ muted: Bool) {
+        t.push(["type": "trackMuted", "participantSid": "pa_local", "trackSid": sid, "muted": muted, "by": "server"])
+    }
+
+    private func expectForbidden(_ target: PublicationTarget, file: StaticString = #filePath, line: UInt = #line) async {
+        do {
+            try await engine.setMuted(target, muted: false)
+            XCTFail("an unmute of a track the server muted must throw", file: file, line: line)
+        } catch let e as PurpleumeError {
+            XCTAssertEqual(e.code, .forbidden, file: file, line: line)
+            XCTAssertFalse(e.retryable, file: file, line: line)
+        } catch {
+            XCTFail("unexpected error \(error)", file: file, line: line)
+        }
+    }
+
+    func testFollowsAServerMuteAndRefusesAnUnmuteLocallyBeforeAnyMediaLeaves() async throws {
         let t = try await connect()
         let media = try await publishCamera(t)
         // The server muted us through the REST API: the publisher is told too.
-        t.push(["type": "trackMuted", "participantSid": "pa_local", "trackSid": "tr_a_0", "muted": true, "by": "server"])
-        await events.wait("trackMuted(local,tr_a_0,true)")
+        serverMute(t, "tr_a_0", true)
+        await events.wait("trackMuted(local,tr_a_0,true) server=true publisher=false")
         XCTAssertFalse(media.isEnabled)
 
-        // The publisher cannot undo it.
-        try await engine.setMuted(.source(.camera), muted: false)
-        await waitUntil("mute message") { !t.sent("mute").isEmpty }
-        XCTAssertTrue(media.isEnabled)
-        t.push(["type": "error", "replyTo": t.sent("mute")[0].id, "code": "forbidden", "message": "track was muted by the server", "fatal": false])
-        await events.wait("trackMuted(local,tr_a_0,true)", count: 2)
+        // Only the server lifts it: refused here, before anything changes.
+        await expectForbidden(.source(.camera))
+        await expectForbidden(.sid("tr_a_0"))
         XCTAssertFalse(media.isEnabled)
+        XCTAssertTrue(t.sent("mute").isEmpty)
+        XCTAssertEqual(events.count("trackMuted(local"), 1)
+        let state = await engine.currentState
+        XCTAssertEqual(state, .connected)
+
+        // Lifted, and the user had not muted: the camera sends again.
+        serverMute(t, "tr_a_0", false)
+        await events.wait("trackMuted(local,tr_a_0,false) server=false publisher=false")
+        XCTAssertTrue(media.isEnabled)
+        XCTAssertEqual(events.count("trackMuted(local"), 2)
+    }
+
+    func testKeepsTheUserMutedWhenTheServerLiftsItsMuteIfTheUserMutedMeanwhile() async throws {
+        let t = try await connect()
+        let media = try await publishCamera(t)
+        serverMute(t, "tr_a_0", true)
+        await events.wait("trackMuted(local,tr_a_0,true) server=true publisher=false")
+
+        // Muting is the user's to say even while the server mutes the track: the server takes
+        // it as the publisher's. Same `muted`, but who holds it changed.
+        try await engine.setMuted(.source(.camera), muted: true)
+        XCTAssertEqual(t.sent("mute").count, 1)
+        XCTAssertEqual(t.sent("mute")[0]["muted"] as? Bool, true)
+        await events.wait("trackMuted(local,tr_a_0,true) server=true publisher=true")
+
+        // The server lifts its mute; the publisher's still stands, so it states `muted: true`.
+        serverMute(t, "tr_a_0", true)
+        await events.wait("trackMuted(local,tr_a_0,true) server=false publisher=true")
+        XCTAssertFalse(media.isEnabled)
+        XCTAssertEqual(t.sent("mute").count, 1)
+
+        // A second server mute is a mute again, not a lift.
+        serverMute(t, "tr_a_0", true)
+        await events.wait("trackMuted(local,tr_a_0,true) server=true publisher=true", count: 2)
+        serverMute(t, "tr_a_0", true)
+        await events.wait("trackMuted(local,tr_a_0,true) server=false publisher=true", count: 2)
+
+        // Only the user unmutes it.
+        try await engine.setMuted(.source(.camera), muted: false)
+        XCTAssertEqual(t.sent("mute").last?["muted"] as? Bool, false)
+        XCTAssertTrue(media.isEnabled)
+        await events.wait("trackMuted(local,tr_a_0,false) server=false publisher=false")
+    }
+
+    func testKeepsTheUserMutedWhenTheLiftCrossesTheUserMuteOnTheWay() async throws {
+        let t = try await connect()
+        let media = try await publishCamera(t)
+        serverMute(t, "tr_a_0", true)
+        await events.wait("trackMuted(local,tr_a_0,true) server=true publisher=false")
+        try await engine.setMuted(.source(.camera), muted: true)
+        // The server lifted its mute before it read our `mute`: it states `muted: false`.
+        serverMute(t, "tr_a_0", false)
+        await events.wait("trackMuted(local,tr_a_0,true) server=false publisher=true")
+        XCTAssertFalse(media.isEnabled)
+        XCTAssertEqual(events.count("trackMuted(local,tr_a_0,false)"), 0)
+    }
+
+    func testTakesTheMuteBackWhenTheServerMutesTheTrackWhileAnUnmuteIsOnItsWay() async throws {
+        let t = try await connect()
+        let media = try await publishCamera(t)
+        try await engine.setMuted(.source(.camera), muted: true)
+        try await engine.setMuted(.source(.camera), muted: false)
+        XCTAssertEqual(t.sent("mute").count, 2)
+        // The REST mute came first; the unmute is then refused.
+        serverMute(t, "tr_a_0", true)
+        t.push(["type": "error", "replyTo": t.sent("mute")[1].id, "code": "forbidden", "message": "track was muted by the server", "fatal": false])
+        // The server still holds the publisher's mute: so does the SDK.
+        await events.wait("trackMuted(local,tr_a_0,true) server=true publisher=true")
+        XCTAssertFalse(media.isEnabled)
+
+        // So the lift says `muted: true`, and the track stays muted until the user unmutes it.
+        serverMute(t, "tr_a_0", true)
+        await events.wait("trackMuted(local,tr_a_0,true) server=false publisher=true")
+        XCTAssertFalse(media.isEnabled)
+        XCTAssertEqual(t.sent("mute").count, 2)
+    }
+
+    func testAppliesAServerMuteOfANewPublicationThatArrivesBeforeItsAnswer() async throws {
+        let t = try await connect()
+        let (media, request) = microphone()
+        let mic = publish(request)
+        let o = try await offer(t, 0)
+        let mid = try XCTUnwrap(o.strings("publications", "mid").first)
+        let sid = "tr_a_\(mid)"
+        // The server tells the publisher of a muted source right after the answer; the SDK may
+        // still be applying the answer then. One for somebody else's unknown track is not kept.
+        serverMute(t, sid, true)
+        t.push(["type": "trackMuted", "participantSid": "pa_other", "trackSid": "tr_nope", "muted": true, "by": "server"])
+        try await answer(t, 0)
+        _ = try await mic.value()
+        var info: PublicationInfo?
+        for case .localTrackPublished(let i, _) in events.events where i.sid == sid { info = i }
+        let published = try XCTUnwrap(info)
+        XCTAssertTrue(published.muted)
+        XCTAssertTrue(published.mutedByServer)
+        XCTAssertFalse(published.mutedByPublisher)
+        XCTAssertFalse(media.isEnabled)
+        // Known before the publication was announced: no event of its own, and not a lift of
+        // anything: it is the first word on this track.
+        XCTAssertEqual(events.count("trackMuted"), 0)
+        XCTAssertTrue(t.sent("mute").isEmpty)
+        // So the next one is the lift.
+        serverMute(t, sid, false)
+        await events.wait("trackMuted(local,\(sid),false) server=false publisher=false")
+        XCTAssertTrue(media.isEnabled)
+    }
+
+    func testLiftingOurOwnMuteLeavesAServerMuteAloneAndSaysTheUnmuteOnceTheServerLiftsIts() async throws {
+        // The camera muted on the way into the background, then muted by the server while the
+        // app was away. Coming back must not ask the server to unmute it (it would refuse).
+        let t = try await connect()
+        let media = try await publishCamera(t)
+        try await engine.setMuted(.source(.camera), muted: true)
+        await waitUntil("mute message") { t.sent("mute").count == 1 }
+        serverMute(t, "tr_a_0", true)
+        await events.wait("trackMuted(local,tr_a_0,true) server=true publisher=true")
+        let lifted = try await engine.liftOwnMute(.source(.camera))
+        XCTAssertFalse(lifted)
+        XCTAssertEqual(t.sent("mute").count, 1, "no unmute is sent")
+        XCTAssertFalse(media.isEnabled)
+        await events.wait("trackMuted(local,tr_a_0,true) server=true publisher=false")
+
+        // The server lifts its mute but still holds the publisher's (`muted: true`): the SDK says
+        // the unmute, and the camera sends again.
+        serverMute(t, "tr_a_0", true)
+        await events.wait("trackMuted(local,tr_a_0,false) server=false publisher=false")
+        await waitUntil("unmute message") { t.sent("mute").count == 2 }
+        XCTAssertEqual(t.sent("mute")[1]["muted"] as? Bool, false)
+        XCTAssertTrue(media.isEnabled)
+    }
+
+    func testLiftingOurOwnMuteUnmutesWhenTheServerDidNotMute() async throws {
+        let t = try await connect()
+        let media = try await publishCamera(t)
+        try await engine.setMuted(.source(.camera), muted: true)
+        await waitUntil("mute message") { t.sent("mute").count == 1 }
+        let lifted = try await engine.liftOwnMute(.source(.camera))
+        XCTAssertTrue(lifted)
+        await waitUntil("unmute message") { t.sent("mute").count == 2 }
+        XCTAssertEqual(t.sent("mute")[1]["muted"] as? Bool, false)
+        XCTAssertTrue(media.isEnabled)
+        await events.wait("trackMuted(local,tr_a_0,false)")
+    }
+
+    func testTakesOffForATrackThatIsNoLongerModerated() async throws {
+        let t = try await connect(
+            options: EngineOptions(autoSubscribe: false), participants: [ben],
+            moderation: ["enabled": true, "available": true, "failMode": "closed", "processedIn": "sjc"])
+        // A remote track not analysed under fail mode closed, then no longer moderated.
+        t.push(["type": "trackModerationStatus", "trackSid": "tr_ben_cam", "participantSid": "pa_ben", "moderation": "unavailable", "reason": "project_concurrency", "failMode": "closed"])
+        t.push(["type": "trackModerationStatus", "trackSid": "tr_ben_cam", "participantSid": "pa_ben", "moderation": "off", "reason": "ignored", "failMode": "open"])
+        await events.wait("trackModerationStatus(user-7,tr_ben_cam,off,-,open)")
+
+        // Our own camera, flagged and cleared, then no longer moderated.
+        let (_, request) = camera()
+        let cam = publish(request)
+        let o = try await offer(t, 0)
+        let mid = try XCTUnwrap(o.strings("publications", "mid").first)
+        let sid = "tr_a_\(mid)"
+        try await answer(t, 0)
+        _ = try await cam.value()
+        t.push(["type": "moderation", "trackSid": sid, "participantSid": "pa_local", "state": "flagged", "category": "sexual", "action": "blur", "incidentId": "inc_1"])
+        t.push(["type": "moderation", "trackSid": sid, "participantSid": "pa_local", "state": "clear", "category": "sexual", "action": "blur"])
+        t.push(["type": "trackModerationStatus", "trackSid": sid, "participantSid": "pa_local", "moderation": "off", "failMode": "open"])
+        await events.wait("trackModerationStatus(local,\(sid),off,-,open)")
+        // An outage leaves an `off` track off, and the recovery does not bring it back.
+        let recoveries = events.count("moderationStatus(true,closed,sjc)")
+        t.push(["type": "moderationStatus", "available": false, "failMode": "closed"])
+        t.push(["type": "moderationStatus", "available": true, "failMode": "closed", "processedIn": "sjc"])
+        await events.wait("moderationStatus(true,closed,sjc)", count: recoveries + 1)
+        XCTAssertEqual(events.count("publicationModeration(\(sid)"), 0)
+        XCTAssertEqual(events.count("publicationModeration(tr_ben_cam"), 0)
+        // No blur and no placeholder for an `off` track.
+        XCTAssertEqual(
+            ModerationCover.of(state: .off, action: .blur, trackFailMode: .closed, roomFailMode: .closed),
+            ModerationCover(blurred: false, placeholder: false))
+    }
+
+    func testKeepsAnOffThatOvertakesTheAnswer() async throws {
+        let t = try await connect(moderation: ["enabled": true, "available": true, "failMode": "open", "processedIn": "sjc"])
+        let (_, request) = camera()
+        let cam = publish(request)
+        let o = try await offer(t, 0)
+        let mid = try XCTUnwrap(o.strings("publications", "mid").first)
+        let sid = "tr_a_\(mid)"
+        t.push(["type": "trackModerationStatus", "trackSid": sid, "participantSid": "pa_local", "moderation": "off", "failMode": "open"])
+        try await answer(t, 0)
+        _ = try await cam.value()
+        await events.wait("trackModerationStatus(local,\(sid),off,-,open)")
     }
 
     func testReportsRemoteMuteChanges() async throws {
@@ -1013,7 +1215,7 @@ final class EngineMuteModerationTests: EngineTestCase {
         t.push(["type": "moderation", "trackSid": "tr_ben_cam", "participantSid": "pa_ben", "state": "clear", "category": "sexual", "action": "blur"])
         await events.wait("moderation", count: 2)
         let ids: [String?] = events.events.compactMap {
-            if case .moderation(_, _, _, _, _, let incidentId) = $0 { return .some(incidentId) }
+            if case .moderation(_, _, _, _, _, let incidentId, _, _) = $0 { return .some(incidentId) }
             return nil
         }
         XCTAssertEqual(ids, ["inc_01JCM4TE0G3K6P9R2V5X8Z1A4D", nil])
@@ -1195,6 +1397,162 @@ extension EngineMuteModerationTests {
     }
 }
 
+// MARK: - Paused moderation
+
+extension EngineMuteModerationTests {
+    private static let resumesAt = "2027-01-07T00:00:00Z"
+
+    private func moderationEvents() -> [(sid: String, state: ModerationState, reason: String?, resumesAt: Date?)] {
+        events.events.compactMap {
+            if case .moderation(_, let sid, let state, _, _, _, let reason, let resumesAt) = $0 { return (sid, state, reason, resumesAt) }
+            return nil
+        }
+    }
+
+    private func publishedInfo(_ sid: String) -> PublicationInfo? {
+        for e in events.events {
+            if case .trackPublished(_, let info) = e, info.sid == sid { return info }
+        }
+        return nil
+    }
+
+    func testAPauseAndAResumeReachTheEventAndThePublication() async throws {
+        let t = try await connect(options: EngineOptions(autoSubscribe: false), participants: [ben])
+        _ = try await publishCamera(t)
+
+        // A remote track: paused for the quota, with the date it resumes.
+        t.push(["type": "moderation", "trackSid": "tr_ben_cam", "participantSid": "pa_ben", "state": "paused", "reason": "quota", "resumesAt": Self.resumesAt])
+        await events.wait("moderation(user-7,tr_ben_cam,paused,quota,\(Self.resumesAt))")
+        let paused = try XCTUnwrap(moderationEvents().last)
+        XCTAssertEqual(paused.resumesAt, ISO8601DateFormatter().date(from: Self.resumesAt))
+        // Our own camera: paused for a review, without a date.
+        t.push(["type": "moderation", "trackSid": "tr_a_0", "participantSid": "pa_local", "state": "paused", "reason": "review"])
+        await events.wait("moderation(local,tr_a_0,paused,review,-)")
+        // An unknown reason is passed through as it is.
+        t.push(["type": "moderation", "trackSid": "tr_ben_cam", "participantSid": "pa_ben", "state": "paused", "reason": "a_reason_from_the_future"])
+        await events.wait("moderation(user-7,tr_ben_cam,paused,a_reason_from_the_future,-)")
+
+        // `moderationStatus` does not change a paused track, either way.
+        t.push(["type": "moderationStatus", "available": false, "failMode": "closed"])
+        t.push(["type": "moderationStatus", "available": true, "failMode": "closed"])
+        await events.wait("moderationStatus(true,closed,-)")
+        XCTAssertEqual(events.count("publicationModeration(tr_ben_cam"), 0)
+        XCTAssertEqual(events.count("publicationModeration(tr_a_0"), 0)
+        // No blur and no placeholder for a paused track (with fail mode closed the server holds it back).
+        XCTAssertEqual(
+            ModerationCover.of(state: .paused, action: .block, trackFailMode: .closed, roomFailMode: .closed),
+            ModerationCover(blurred: false, placeholder: false))
+
+        // Resumed: the track is clear again, so the next outage makes it unavailable.
+        t.push(["type": "moderation", "trackSid": "tr_ben_cam", "participantSid": "pa_ben", "state": "resumed"])
+        await events.wait("moderation(user-7,tr_ben_cam,resumed,-,-)")
+        t.push(["type": "moderationStatus", "available": false, "failMode": "open"])
+        await events.wait("moderationStatus(false,open,-)")
+        XCTAssertEqual(events.count("publicationModeration(tr_ben_cam,unavailable)"), 1)
+        XCTAssertEqual(events.count("publicationModeration(tr_a_0"), 0, "our own camera is still paused")
+        t.push(["type": "moderationStatus", "available": true, "failMode": "open"])
+        await events.wait("moderationStatus(true,open,-)")
+
+        // A `trackModerationStatus` replaces a pause.
+        t.push(["type": "trackModerationStatus", "trackSid": "tr_a_0", "participantSid": "pa_local", "moderation": "unavailable", "reason": "node_concurrency", "failMode": "closed"])
+        await events.wait("trackModerationStatus(local,tr_a_0,unavailable,node_concurrency,closed)")
+
+        // Flagged and clear behave as before and carry no reason.
+        t.push(["type": "moderation", "trackSid": "tr_ben_cam", "participantSid": "pa_ben", "state": "flagged", "category": "sexual", "action": "blur"])
+        await events.wait("moderation(user-7,tr_ben_cam,flagged,sexual,blur)")
+        t.push(["type": "moderation", "trackSid": "tr_ben_cam", "participantSid": "pa_ben", "state": "clear", "category": "sexual", "action": "blur"])
+        await events.wait("moderation(user-7,tr_ben_cam,clear,sexual,blur)")
+        let last = try XCTUnwrap(moderationEvents().last)
+        XCTAssertNil(last.reason)
+        XCTAssertNil(last.resumesAt)
+
+        // A state this SDK does not know is still ignored.
+        let before = events.count("moderation(")
+        t.push(["type": "moderation", "trackSid": "tr_ben_cam", "participantSid": "pa_ben", "state": "suspended", "reason": "quota"])
+        t.push(["type": "moderationStatus", "available": true, "failMode": "open", "processedIn": "sjc"])
+        await events.wait("moderationStatus(true,open,sjc)")
+        XCTAssertEqual(events.count("moderation("), before)
+    }
+
+    func testALateJoinerSeesAPausedTrackInJoinedAndTrackPublishedWithoutAnEvent() async throws {
+        let paused = Fixture.participant("pa_ben", "user-7", tracks: [
+            Fixture.track("tr_ben_cam", moderation: "paused", pause: ["reason": "quota", "resumesAt": Self.resumesAt]),
+            Fixture.track("tr_ben_mic", kind: "audio", source: "microphone", moderation: "off"),
+        ])
+        let t = try await connect(options: EngineOptions(autoSubscribe: false), participants: [paused])
+        XCTAssertEqual(publishedInfo("tr_ben_cam")?.moderation, .paused)
+        XCTAssertEqual(
+            publishedInfo("tr_ben_cam")?.moderationPause,
+            ModerationPause(reason: "quota", resumesAt: ISO8601DateFormatter().date(from: Self.resumesAt)))
+
+        t.push(["type": "trackPublished", "participantSid": "pa_ben", "track": Fixture.track("tr_ben_screen", source: "screen", moderation: "paused", pause: ["reason": "review"])])
+        await events.wait("trackPublished(tr_ben_screen)")
+        XCTAssertEqual(publishedInfo("tr_ben_screen")?.moderationPause, ModerationPause(reason: "review"))
+        // A malformed `moderationPause` does not cost the track.
+        var odd = Fixture.track("tr_ben_odd", source: "screen", moderation: "paused")
+        odd["moderationPause"] = "quota"
+        t.push(["type": "trackPublished", "participantSid": "pa_ben", "track": odd])
+        await events.wait("trackPublished(tr_ben_odd)")
+        XCTAssertEqual(publishedInfo("tr_ben_odd")?.moderation, .paused)
+        XCTAssertEqual(publishedInfo("tr_ben_odd")?.moderationPause, ModerationPause(reason: ""))
+        // A track that is not paused has no pause.
+        XCTAssertEqual(publishedInfo("tr_ben_mic")?.moderation, .off)
+        XCTAssertNil(publishedInfo("tr_ben_mic")?.moderationPause)
+        XCTAssertEqual(events.count("moderation("), 0)
+
+        t.push(["type": "moderationStatus", "available": false, "failMode": "closed"])
+        await events.wait("moderationStatus(false,closed,-)")
+        XCTAssertEqual(events.count("publicationModeration("), 0)
+    }
+
+    func testKeepsAPauseThatOvertakesTheAnswer() async throws {
+        let t = try await connect()
+        let (_, request) = camera()
+        let cam = publish(request)
+        let o = try await offer(t, 0)
+        let mid = try XCTUnwrap(o.strings("publications", "mid").first)
+        let sid = "tr_a_\(mid)"
+        t.push(["type": "moderation", "trackSid": sid, "participantSid": "pa_local", "state": "paused", "reason": "quota", "resumesAt": Self.resumesAt])
+        // A pause of an unknown track of somebody else is not kept.
+        t.push(["type": "moderation", "trackSid": "tr_nope", "participantSid": "pa_other", "state": "paused", "reason": "quota"])
+        try await answer(t, 0)
+        _ = try await cam.value()
+        await events.wait("moderation(local,\(sid),paused,quota,\(Self.resumesAt))")
+        let names = events.names
+        let published = try XCTUnwrap(names.firstIndex(of: "localTrackPublished(\(sid))"))
+        let pause = try XCTUnwrap(names.firstIndex { $0.hasPrefix("moderation(local") })
+        XCTAssertLessThan(published, pause)
+        XCTAssertEqual(events.count("moderation("), 1)
+    }
+
+    func testResumeTakesAPauseFromJoined() async throws {
+        let onlyCam = Fixture.participant("pa_ben", "user-7", tracks: [Fixture.track("tr_ben_cam")])
+        let t = try await connect(participants: [onlyCam])
+        try await answer(t, 0)
+        await events.wait("trackSubscribed(tr_ben_cam)")
+        let (_, camRequest) = camera()
+        let cam = publish(camRequest)
+        try await answer(t, 1)
+        let camSid = try await cam.value().sid
+
+        // The pause began during the gap.
+        let pausedBen = Fixture.participant("pa_ben", "user-7", tracks: [
+            Fixture.track("tr_ben_cam", moderation: "paused", pause: ["reason": "quota", "resumesAt": Self.resumesAt]),
+        ])
+        let own: [String: Any] = [
+            "sid": camSid, "kind": "video", "source": "camera", "muted": false, "moderation": "paused",
+            "moderationPause": ["reason": "quota", "resumesAt": Self.resumesAt],
+        ]
+        t.serverClose(1006)
+        await clock.fireWhenPending(.reconnectDelay)
+        _ = try await connection(1)
+        try await completeJoin(1, resumed: true, participants: [pausedBen], ownTracks: [own])
+        await events.wait("reconnected(true)")
+        XCTAssertEqual(events.count("publicationModeration(\(camSid),paused,quota)"), 1)
+        XCTAssertEqual(events.count("publicationModeration(tr_ben_cam,paused,quota)"), 1)
+    }
+}
+
 // MARK: - Reconnection
 
 final class EngineReconnectTests: EngineTestCase {
@@ -1365,7 +1723,7 @@ final class EngineReconnectTests: EngineTestCase {
         XCTAssertTrue(micMedia.isEnabled)
         var flaggedWithBlock = false
         for e in events.events {
-            if case .publicationModeration(let identity, let sid, let state, let action) = e,
+            if case .publicationModeration(let identity, let sid, let state, let action, _) = e,
                identity == nil, sid == camSid, state == .flagged, action == .block {
                 flaggedWithBlock = true
             }
@@ -1414,6 +1772,118 @@ final class EngineReconnectTests: EngineTestCase {
         XCTAssertEqual(t2.sent("mute")[0]["trackSid"] as? String, "tr_a_1")
         XCTAssertEqual(t2.sent("mute")[0]["muted"] as? Bool, true)
         XCTAssertEqual(events.count("trackMuted(local,tr_a_1"), 1)
+    }
+
+    /// Connected with Ben's camera subscribed and our camera published as `tr_a_1`.
+    private func establishedWithCamera() async throws -> (FakeTransport, FakeLocalMedia) {
+        let onlyCam = Fixture.participant("pa_ben", "user-7", tracks: [Fixture.track("tr_ben_cam")])
+        let t = try await connect(participants: [onlyCam])
+        try await answer(t, 0)
+        await events.wait("trackSubscribed(tr_ben_cam)")
+        let (media, request) = camera()
+        let cam = publish(request)
+        try await answer(t, 1)
+        _ = try await cam.value()
+        return (t, media)
+    }
+
+    private func pushServerMute(_ t: FakeTransport, _ participantSid: String, _ sid: String, _ muted: Bool) {
+        t.push(["type": "trackMuted", "participantSid": participantSid, "trackSid": sid, "muted": muted, "by": "server"])
+    }
+
+    func testAFreshRejoinDoesNotTurnAServerMuteIntoAMuteOfTheUser() async throws {
+        let (t, camMedia) = try await establishedWithCamera()
+        let (micMedia, micRequest) = microphone()
+        let mic = publish(micRequest)
+        try await answer(t, 2)
+        let micSid = try await mic.value().sid
+        // The server muted both; the user muted the camera too.
+        pushServerMute(t, "pa_local", "tr_a_1", true)
+        pushServerMute(t, "pa_local", micSid, true)
+        await events.wait("trackMuted(local,\(micSid),true) server=true publisher=false")
+        try await engine.setMuted(.source(.camera), muted: true)
+        await events.wait("trackMuted(local,tr_a_1,true) server=true publisher=true")
+
+        t.serverClose(1006)
+        await clock.fireWhenPending(.reconnectDelay)
+        let ben2 = Fixture.participant("pa_ben2", "user-7", tracks: [Fixture.track("tr_ben_cam2")])
+        try await completeJoin(1, sid: "pa_local2", resumed: false, participants: [ben2])
+        let t2 = try await connection(1)
+        try await answer(t2, 0, label: "b")
+        await events.wait("reconnected(false)")
+        await events.wait("localTrackPublished(tr_b_", count: 2)
+        var fresh: [TrackSource: PublicationInfo] = [:]
+        for case .localTrackPublished(let info, _) in events.events where info.sid.hasPrefix("tr_b_") { fresh[info.source] = info }
+        let cam2 = try XCTUnwrap(fresh[.camera])
+        let mic2 = try XCTUnwrap(fresh[.microphone])
+        // The new session holds no server mute: only the user's own is sent again.
+        await waitUntil("mute of the camera") { t2.sent("mute").count == 1 }
+        XCTAssertEqual(t2.sent("mute").count, 1)
+        XCTAssertEqual(t2.sent("mute")[0]["trackSid"] as? String, cam2.sid)
+        XCTAssertEqual(t2.sent("mute")[0]["muted"] as? Bool, true)
+        XCTAssertTrue(cam2.muted)
+        XCTAssertTrue(cam2.mutedByPublisher)
+        XCTAssertFalse(cam2.mutedByServer)
+        XCTAssertFalse(camMedia.isEnabled)
+        XCTAssertFalse(mic2.muted)
+        XCTAssertFalse(mic2.mutedByServer)
+        XCTAssertTrue(micMedia.isEnabled)
+
+        // A server that carries the mute over tells the new publication: it is the server's again.
+        pushServerMute(t2, "pa_local2", mic2.sid, true)
+        await events.wait("trackMuted(local,\(mic2.sid),true) server=true publisher=false")
+        XCTAssertFalse(micMedia.isEnabled)
+    }
+
+    func testAResumeKeepsAServerMuteApartFromAMuteOfTheUserThatTheServerAlsoHolds() async throws {
+        let (t, media) = try await establishedWithCamera()
+        pushServerMute(t, "pa_local", "tr_a_1", true)
+        await events.wait("trackMuted(local,tr_a_1,true) server=true publisher=false")
+        // The user muted too while the server muted the track.
+        try await engine.setMuted(.source(.camera), muted: true)
+        await events.wait("trackMuted(local,tr_a_1,true) server=true publisher=true")
+
+        t.serverClose(1006)
+        await clock.fireWhenPending(.reconnectDelay)
+        let t2 = try await connection(1)
+        // The server lifted its own mute during the gap; the publisher's is still in force there.
+        let onlyCam = Fixture.participant("pa_ben", "user-7", tracks: [Fixture.track("tr_ben_cam")])
+        try await completeJoin(1, resumed: true, participants: [onlyCam], ownTracks: [
+            ["sid": "tr_a_1", "kind": "video", "source": "camera", "muted": true, "moderation": "off", "mutedBy": "publisher"],
+        ])
+        await events.wait("reconnected(true)")
+        await events.wait("trackMuted(local,tr_a_1,true) server=false publisher=true")
+        XCTAssertFalse(media.isEnabled)
+        XCTAssertTrue(t2.sent("mute").isEmpty)
+        XCTAssertEqual(events.count("trackMuted(local,tr_a_1,false)"), 0)
+        try await answer(t2, 0)
+    }
+
+    func testAResumeSaysTheMuteOfTheUserAgainWhenTheServerStillMutesTheTrack() async throws {
+        let (t, media) = try await establishedWithCamera()
+        pushServerMute(t, "pa_local", "tr_a_1", true)
+        await events.wait("trackMuted(local,tr_a_1,true) server=true publisher=false")
+        try await engine.setMuted(.source(.camera), muted: true)
+        await events.wait("trackMuted(local,tr_a_1,true) server=true publisher=true")
+
+        // That `mute` may have been lost with the socket; the server still mutes the track.
+        t.serverClose(1006)
+        await clock.fireWhenPending(.reconnectDelay)
+        let t2 = try await connection(1)
+        let onlyCam = Fixture.participant("pa_ben", "user-7", tracks: [Fixture.track("tr_ben_cam")])
+        try await completeJoin(1, resumed: true, participants: [onlyCam], ownTracks: [
+            ["sid": "tr_a_1", "kind": "video", "source": "camera", "muted": true, "moderation": "off", "mutedBy": "server"],
+        ])
+        await events.wait("reconnected(true)")
+        // The server takes the publisher's mute while it mutes the track: so the lift leaves it muted.
+        await waitUntil("mute repeated") { t2.sent("mute").count == 1 }
+        XCTAssertEqual(t2.sent("mute")[0]["trackSid"] as? String, "tr_a_1")
+        XCTAssertEqual(t2.sent("mute")[0]["muted"] as? Bool, true)
+        XCTAssertEqual(events.count("trackMuted(local,tr_a_1"), 2, "nothing changed for the application")
+        try await answer(t2, 0)
+        pushServerMute(t2, "pa_local", "tr_a_1", true)
+        await events.wait("trackMuted(local,tr_a_1,true) server=false publisher=true")
+        XCTAssertFalse(media.isEnabled)
     }
 
     func testAbandonsTheOfferInFlightWhenTheSocketDropsAndRollsItBack() async throws {
@@ -1531,7 +2001,7 @@ final class EngineReconnectTests: EngineTestCase {
     }
 
     func testATokenProviderThatNeverAnswersTimesOutAfterTenSeconds() async throws {
-        // O3 MB14: the provider ignores cancellation and does not return.
+        // The provider ignores cancellation and does not return.
         let hold = Hold()
         defer { hold.release() }
         let t = try await connect(options: EngineOptions(tokenProvider: {
@@ -1673,6 +2143,31 @@ final class EngineReconnectTests: EngineTestCase {
         await events.wait("disconnected(kicked,forbidden)")
         XCTAssertEqual(disconnectError()?.reason, "banned")
         XCTAssertFalse(disconnectError()?.message.isEmpty ?? true)
+    }
+
+    func testAKickedWhoseCloseIsADropEndsTheRoomInsteadOfRejoining() async throws {
+        // the socket went before the close frame. The server is done with us all the
+        // same; the Android SDK does the same (O4MobileTest).
+        let t = try await connect()
+        t.push(["type": "kicked", "reason": "kicked", "message": "Removed by the host"])
+        t.serverClose(1006)
+        await events.wait("disconnected(kicked,forbidden)")
+        XCTAssertEqual(disconnectError()?.reason, "kicked")
+        XCTAssertEqual(server.transports.count, 1)
+        XCTAssertEqual(events.count("reconnecting"), 0)
+    }
+
+    func testTheReasonOfAKickedPicksTheEndWhenTheCloseIsADrop() async throws {
+        let t = try await connect()
+        t.push(["type": "kicked", "reason": "replaced"])
+        t.serverClose(1006)
+        await events.wait("disconnected(replaced,")
+        XCTAssertEqual(server.transports.count, 1)
+        XCTAssertEqual(ClosePolicy.closeCode(forKicked: "room_closed"), 4001)
+        XCTAssertEqual(ClosePolicy.closeCode(forKicked: "account_suspended"), 4403)
+        XCTAssertEqual(ClosePolicy.closeCode(forKicked: "free_allowance_exhausted"), 4403)
+        XCTAssertEqual(ClosePolicy.closeCode(forKicked: "moderation"), 4000)
+        XCTAssertEqual(ClosePolicy.closeCode(forKicked: "something_new"), 4000)
     }
 
     func testARefusedRejoinWhoseCloseFrameIsNotSeenIsNotRetried() async throws {

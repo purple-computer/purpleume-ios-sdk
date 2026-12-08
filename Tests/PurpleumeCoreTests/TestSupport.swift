@@ -673,9 +673,17 @@ final class EventLog: @unchecked Sendable {
         case .trackSubscribed(_, let sid, _): return "trackSubscribed(\(sid))"
         case .trackUnsubscribed(_, let sid): return "trackUnsubscribed(\(sid))"
         case .trackMuted(let identity, let sid, let muted): return "trackMuted(\(identity ?? "local"),\(sid),\(muted))"
-        case .moderation(let identity, let sid, let state, let category, let action, _):
+        case .localTrackMuted(let sid, let muted, let byServer, let byPublisher):
+            return "trackMuted(local,\(sid),\(muted)) server=\(byServer) publisher=\(byPublisher)"
+        case .moderation(let identity, let sid, let state, let category, let action, _, let reason, let resumesAt):
+            if state == .paused || state == .resumed {
+                let at = resumesAt.map { ISO8601DateFormatter().string(from: $0) } ?? "-"
+                return "moderation(\(identity ?? "local"),\(sid),\(state.rawValue),\(reason ?? "-"),\(at))"
+            }
             return "moderation(\(identity ?? "local"),\(sid),\(state.rawValue),\(category.rawValue),\(action.rawValue))"
-        case .publicationModeration(_, let sid, let state, _): return "publicationModeration(\(sid),\(state.rawValue))"
+        case .publicationModeration(_, let sid, let state, _, let pause):
+            if let pause = pause { return "publicationModeration(\(sid),\(state.rawValue),\(pause.reason))" }
+            return "publicationModeration(\(sid),\(state.rawValue))"
         case .moderationStatus(let s): return "moderationStatus(\(s.available),\(s.failMode.rawValue),\(s.processedIn ?? "-"))"
         case .trackModerationStatus(let identity, let sid, let state, let reason, let failMode):
             return "trackModerationStatus(\(identity ?? "local"),\(sid),\(state.rawValue),\(reason ?? "-"),\(failMode.rawValue))"
@@ -747,9 +755,11 @@ enum Fixture {
     ]
 
     static func track(_ sid: String, kind: String = "video", source: String = "camera", muted: Bool = false,
-                      moderation: String = "clear", action: String? = nil, layers: [[String: Any]]? = nil) -> [String: Any] {
+                      moderation: String = "clear", action: String? = nil, pause: [String: Any]? = nil,
+                      layers: [[String: Any]]? = nil) -> [String: Any] {
         var t: [String: Any] = ["sid": sid, "kind": kind, "source": source, "muted": muted, "moderation": moderation]
         if let action = action { t["moderationAction"] = action }
+        if let pause = pause { t["moderationPause"] = pause }
         if let layers = layers { t["layers"] = layers }
         return t
     }

@@ -60,16 +60,23 @@ extension RoomEngine {
             removePublication(p, pub, negotiate: true)
 
         case "trackMuted":
-            guard let tm = m.decode(TrackMutedMessage.self),
-                  let found = findPublication(participantSid: tm.participantSid, trackSid: tm.trackSid) else { return }
+            guard let tm = m.decode(TrackMutedMessage.self) else { return }
+            guard let found = findPublication(participantSid: tm.participantSid, trackSid: tm.trackSid) else {
+                // A server mute of a new publication of ours, sent right after the answer: it
+                // can arrive while the answer is still being applied. Kept and applied when
+                // the publication is established.
+                if let local = local, tm.participantSid == local.sid {
+                    earlyMute.removeValue(forKey: tm.trackSid)
+                    earlyMute[tm.trackSid] = tm.muted
+                    if earlyMute.count > EngineConstants.maxEarlyTrackStatus, let first = earlyMute.keys.first {
+                        earlyMute.removeValue(forKey: first)
+                    }
+                }
+                return
+            }
             switch found {
             case .local(let slot):
-                // Only the server reports our own tracks: it muted or unmuted us (REST).
-                slot.mutedByServer = tm.muted && tm.by == "server"
-                guard slot.muted != tm.muted else { return }
-                slot.muted = tm.muted
-                slot.media.setEnabled(!tm.muted)
-                emit(.trackMuted(identity: nil, sid: tm.trackSid, muted: tm.muted))
+                onOwnTrackMuted(slot, sid: tm.trackSid, muted: tm.muted)
             case .remote(let p, let pub):
                 guard pub.muted != tm.muted else { return }
                 pub.muted = tm.muted
@@ -78,26 +85,23 @@ extension RoomEngine {
 
         case "moderation":
             // Sent to everyone, including the publisher: the local preview is moderated too.
+            // A state this SDK does not know changes nothing (section 8).
             guard let mod = m.decode(ModerationMessage.self),
-                  let state = ModerationState(rawValue: mod.state),
-                  let found = findPublication(participantSid: mod.participantSid, trackSid: mod.trackSid) else { return }
-            let action = ModerationAction(wire: mod.action)
-            let trackState: TrackModerationState = state == .flagged ? .flagged : .clear
-            let category = ModerationCategory(rawValue: mod.category ?? "")
-            var identity: String?
-            switch found {
-            case .local(let slot):
-                slot.moderation = trackState
-                slot.moderationAction = state == .flagged ? action : nil
-                slot.unavailableByItself = false
-                slot.trackStatus = nil
-            case .remote(let p, let pub):
-                pub.moderation = trackState
-                pub.moderationAction = state == .flagged ? action : nil
-                pub.unavailableByItself = false
-                identity = p.identity
+                  let state = ModerationState(rawValue: mod.state) else { return }
+            guard let found = findPublication(participantSid: mod.participantSid, trackSid: mod.trackSid) else {
+                // A pause of a track of our own is announced to us before the answer that tells
+                // us its sid can arrive (section 4.8): kept and applied when the answer does.
+                if let local = local, mod.participantSid == local.sid {
+                    earlyModerationPause.removeAll { $0.trackSid == mod.trackSid }
+                    if state == .paused {
+                        earlyTrackStatus.removeAll { $0.trackSid == mod.trackSid }
+                        earlyModerationPause.append(mod)
+                        if earlyModerationPause.count > EngineConstants.maxEarlyTrackStatus { earlyModerationPause.removeFirst() }
+                    }
+                }
+                return
             }
-            emit(.moderation(identity: identity, sid: mod.trackSid, state: state, category: category, action: action, incidentId: mod.incidentId))
+            applyModeration(found, mod, state)
 
         case "moderationStatus":
             let ms = m.decode(ModerationStatusMessage.self)
@@ -122,27 +126,29 @@ extension RoomEngine {
                     slot.unavailableByItself = false
                     slot.trackStatus = nil
                 }
-                emit(.publicationModeration(identity: nil, sid: sid, state: next, action: nil))
+                emit(.publicationModeration(identity: nil, sid: sid, state: next, action: nil, pause: nil))
             }
             for p in participants.values {
                 for pub in p.pubs.values {
                     guard let next = RoomEngine.availabilityTransition(pub.moderation, available) else { continue }
                     pub.moderation = next
                     if available { pub.unavailableByItself = false }
-                    emit(.publicationModeration(identity: p.identity, sid: pub.sid, state: next, action: nil))
+                    emit(.publicationModeration(identity: p.identity, sid: pub.sid, state: next, action: nil, pause: nil))
                 }
             }
 
         case "trackModerationStatus":
             // Sent to everyone, including the publisher.
             guard let tms = m.decode(TrackModerationStatusMessage.self) else { return }
-            // Only the three documented states are meaningful here; anything else is ignored.
-            guard let state = TrackModerationState(rawValue: tms.moderation), state != .off else { return }
+            // A state this SDK does not know changes nothing (section 8). `off`: the track is no
+            // longer moderated (the project's settings changed).
+            guard let state = TrackModerationState(rawValue: tms.moderation) else { return }
             guard let found = findPublication(participantSid: tms.participantSid, trackSid: tms.trackSid) else {
                 // About a track of our own whose sid the answer has not told us yet: the message
                 // can overtake that answer. It is kept and applied when the answer arrives
                 // (section 4.8).
                 if let local = local, tms.participantSid == local.sid {
+                    earlyModerationPause.removeAll { $0.trackSid == tms.trackSid }
                     earlyTrackStatus.removeAll { $0.trackSid == tms.trackSid }
                     earlyTrackStatus.append(tms)
                     if earlyTrackStatus.count > EngineConstants.maxEarlyTrackStatus { earlyTrackStatus.removeFirst() }
@@ -199,6 +205,81 @@ extension RoomEngine {
         }
     }
 
+    /// `trackMuted` for a track of our own. Only the server reports our own tracks, and only
+    /// when its mute changed (REST); `muted` is the effective state (protocol section 4.5). So a
+    /// message while the server's mute of this very track is in force is its lift, even with
+    /// `muted: true`: the server then still holds the publisher's own mute.
+    private func onOwnTrackMuted(_ slot: PubSlot, sid: String, muted: Bool) {
+        let lift = !muted || (slot.serverMuted && slot.serverMutedSid == sid)
+        if lift {
+            slot.serverMuted = false
+            slot.serverMutedSid = nil
+            // The server still holds a mute of ours the user has lifted since (a `mute` lost
+            // with a socket, or refused while the server muted the track): what the user
+            // chose stands.
+            if muted && !slot.userMuted, let signal = signal {
+                let id = send(signal, MuteRequest(trackSid: sid, muted: false))
+                pendingMutes[id] = (slot.id, true)
+            }
+        } else {
+            slot.serverMuted = true
+            slot.serverMutedSid = sid
+        }
+        applyMute(slot)
+    }
+
+    /// The answer told us the sid of `slot`: apply the server mute that arrived for it before
+    /// that, if there was one. Not a lift of anything: it is the first word on this track.
+    func applyEarlyMute(_ slot: PubSlot) {
+        guard let sid = slot.sid, let muted = earlyMute.removeValue(forKey: sid) else { return }
+        slot.serverMuted = muted
+        slot.serverMutedSid = muted ? sid : nil
+    }
+
+    /// Apply a `moderation` message to the publication it is about and tell the owner.
+    private func applyModeration(_ found: Found, _ mod: ModerationMessage, _ state: ModerationState) {
+        let action = ModerationAction(wire: mod.action)
+        let category = ModerationCategory(rawValue: mod.category ?? "")
+        let trackState: TrackModerationState
+        var pause: ModerationPause?
+        switch state {
+        case .flagged: trackState = .flagged
+        case .clear, .resumed: trackState = .clear
+        case .paused:
+            trackState = .paused
+            // Unknown reasons are passed through as they are.
+            pause = ModerationPause(reason: mod.reason ?? "", resumesAt: ModerationPause.date(mod.resumesAt))
+        }
+        let flaggedAction: ModerationAction? = state == .flagged ? action : nil
+        var identity: String?
+        switch found {
+        case .local(let slot):
+            slot.moderation = trackState
+            slot.moderationAction = flaggedAction
+            slot.moderationPause = pause
+            slot.unavailableByItself = false
+            slot.trackStatus = nil
+        case .remote(let p, let pub):
+            pub.moderation = trackState
+            pub.moderationAction = flaggedAction
+            pub.moderationPause = pause
+            pub.unavailableByItself = false
+            identity = p.identity
+        }
+        emit(.moderation(
+            identity: identity, sid: mod.trackSid, state: state, category: category, action: action,
+            incidentId: mod.incidentId, reason: pause?.reason, resumesAt: pause?.resumesAt))
+    }
+
+    /// The answer told us the sid of `slot`: apply the `moderation {state: "paused"}` that
+    /// arrived for it before that, if there was one.
+    func applyEarlyModerationPause(_ slot: PubSlot) {
+        guard let sid = slot.sid, let index = earlyModerationPause.firstIndex(where: { $0.trackSid == sid }) else { return }
+        let mod = earlyModerationPause.remove(at: index)
+        guard slot.kind == .video else { return }
+        applyModeration(.local(slot), mod, .paused)
+    }
+
     /// Apply a `trackModerationStatus` to the publication it is about and tell the owner.
     private func applyTrackStatus(_ found: Found, _ tms: TrackModerationStatusMessage, _ state: TrackModerationState) {
         // An unknown fail mode is treated as `open` (section 8).
@@ -210,14 +291,18 @@ extension RoomEngine {
             slot.unavailableByItself = state == .unavailable
             slot.trackStatus = state == .unavailable ? OwnTrackStatus(reason: tms.reason, failMode: failMode) : nil
             if state != .flagged { slot.moderationAction = nil }
+            // A `trackModerationStatus` replaces a pause.
+            slot.moderationPause = nil
         case .remote(let p, let pub):
             pub.moderation = state
+            pub.moderationPause = nil
             pub.unavailableByItself = state == .unavailable
             if state != .flagged { pub.moderationAction = nil }
             identity = p.identity
         }
-        // Unknown reasons are passed through as they are.
-        emit(.trackModerationStatus(identity: identity, sid: tms.trackSid, state: state, reason: tms.reason, failMode: failMode))
+        // Unknown reasons are passed through as they are; a reason only comes with `unavailable`.
+        let reason = state == .unavailable ? tms.reason : nil
+        emit(.trackModerationStatus(identity: identity, sid: tms.trackSid, state: state, reason: reason, failMode: failMode))
     }
 
     /// The answer told us the sid of `slot`: apply the `trackModerationStatus` that arrived
@@ -225,7 +310,7 @@ extension RoomEngine {
     func applyEarlyTrackStatus(_ slot: PubSlot) {
         guard let sid = slot.sid, let index = earlyTrackStatus.firstIndex(where: { $0.trackSid == sid }) else { return }
         let tms = earlyTrackStatus.remove(at: index)
-        guard slot.kind == .video, let state = TrackModerationState(rawValue: tms.moderation), state != .off else { return }
+        guard slot.kind == .video, let state = TrackModerationState(rawValue: tms.moderation) else { return }
         applyTrackStatus(.local(slot), tms, state)
     }
 
@@ -247,33 +332,33 @@ extension RoomEngine {
         guard let slot = pubSlots.first(where: { $0.sid == t.sid }) else { return }
         let sid = t.sid
 
-        // Mute. A mute made by the server is the server's to lift; our own is ours to state.
-        let serverSaysMuted = t.muted == true
-        if serverSaysMuted && t.mutedBy == "server" {
-            slot.mutedByServer = true
-            if !slot.muted {
-                slot.muted = true
-                slot.media.setEnabled(false)
-                emit(.trackMuted(identity: nil, sid: sid, muted: true))
+        // Mute. A mute made by the server is the server's to lift; our own is ours to state,
+        // and is kept apart from the server's.
+        let listed = t.muted == true
+        if listed && t.mutedBy == "server" {
+            // As on `trackMuted {muted: true, by: "server"}`.
+            slot.serverMuted = true
+            slot.serverMutedSid = sid
+            // The server takes the publisher's own mute while it mutes the track too; ours may
+            // have been lost with the socket. (An unmute cannot be said now: it is said when
+            // the server lifts its mute.)
+            if slot.userMuted, let signal = signal {
+                let id = send(signal, MuteRequest(trackSid: sid, muted: true))
+                pendingMutes[id] = (slot.id, false)
             }
         } else {
-            // An unknown `mutedBy` is treated as `publisher` (section 8).
-            let liftedByServer = slot.mutedByServer && !serverSaysMuted
-            slot.mutedByServer = false
-            if slot.muted != serverSaysMuted {
-                if liftedByServer {
-                    // The server muted us before the drop and unmuted us during it.
-                    slot.muted = false
-                    slot.media.setEnabled(true)
-                    emit(.trackMuted(identity: nil, sid: sid, muted: false))
-                } else if let signal = signal {
-                    // Our own last `mute` was lost with the socket. What the user chose stands
-                    // (a muted microphone is never opened by a reconnect): say it again.
-                    let id = send(signal, MuteRequest(trackSid: sid, muted: slot.muted))
-                    pendingMutes[id] = (slot.id, !slot.muted)
-                }
+            // An unknown `mutedBy` is treated as `publisher` (section 8). A server mute from
+            // before the drop was lifted during it.
+            slot.serverMuted = false
+            slot.serverMutedSid = nil
+            if slot.userMuted != listed, let signal = signal {
+                // Our own last `mute` was lost with the socket. What the user chose stands
+                // (a muted microphone is never opened by a reconnect): say it again.
+                let id = send(signal, MuteRequest(trackSid: sid, muted: slot.userMuted))
+                pendingMutes[id] = (slot.id, !slot.userMuted)
             }
         }
+        applyMute(slot)
 
         // Moderation: video only, and only a state this SDK version knows.
         guard slot.kind == .video, let state = TrackModerationState(rawValue: t.moderation ?? "") else { return }
@@ -284,16 +369,18 @@ extension RoomEngine {
         if state == .unavailable, let mode = t.moderationFailMode {
             status = OwnTrackStatus(reason: t.moderationReason, failMode: ModerationFailMode(wire: mode))
         }
-        let stateChanged = slot.moderation != state || slot.moderationAction != action
+        let pause = ModerationPause.of(state, t.moderationPause)
+        let stateChanged = slot.moderation != state || slot.moderationAction != action || slot.moderationPause != pause
         let statusChanged = slot.trackStatus != status
         let hadStatus = slot.trackStatus != nil
         slot.moderation = state
         slot.moderationAction = action
+        slot.moderationPause = pause
         slot.trackStatus = status
         slot.unavailableByItself = status != nil
         // The silent event first: it makes the owner forget the per-track fail mode it kept.
         if stateChanged || (statusChanged && status == nil) {
-            emit(.publicationModeration(identity: nil, sid: sid, state: state, action: action))
+            emit(.publicationModeration(identity: nil, sid: sid, state: state, action: action, pause: pause))
         }
         // Then what the missed `trackModerationStatus` would have said.
         if let status = status {
@@ -337,18 +424,23 @@ extension RoomEngine {
 
     private func revertMute(slotId: Int, previous: Bool, _ wire: ErrorMessage) {
         log.warn("the server refused the mute change", ["code": wire.code, "message": wire.message])
-        guard let slot = pubSlots.first(where: { $0.id == slotId }), let sid = slot.sid, slot.muted != previous else { return }
-        slot.muted = previous
-        slot.media.setEnabled(!previous)
-        emit(.trackMuted(identity: nil, sid: sid, muted: previous))
+        guard let slot = pubSlots.first(where: { $0.id == slotId }), slot.sid != nil, slot.userMuted != previous else { return }
+        slot.userMuted = previous
+        applyMute(slot)
     }
 
     // MARK: - Reconnection
 
-    func handleSignalClose(_ conn: SignalConn, _ info: CloseInfo) {
+    func handleSignalClose(_ conn: SignalConn, _ closed: CloseInfo) {
         guard conn === signal, state != .disconnected else { return }
         signal = nil
-        log.info("signaling closed (\(info.code))")
+        log.info("signaling closed (\(closed.code))")
+        var info = closed
+        // After a `kicked` the session is over whatever code the close carries: it ends
+        // as if the close had the code the `kicked` announces.
+        if let kicked = info.kicked, !ClosePolicy.classify(info.code).isTerminal {
+            info.code = ClosePolicy.closeCode(forKicked: kicked.reason)
+        }
         let action = ClosePolicy.classify(info.code)
         if case .terminal(let reason) = action {
             finalize(reason, error: closeError(reason, info))
@@ -476,7 +568,7 @@ extension RoomEngine {
                 if rejected { tokenRetried = true }
                 do {
                     // An application that never answers must not keep the room reconnecting
-                    // for ever (O3 MB14): after `tokenProviderTimeoutMs` it counts as a failure.
+                    // for ever: after `tokenProviderTimeoutMs` it counts as a failure.
                     let newToken = try await withDeadline(
                         ms: EngineConstants.tokenProviderTimeoutMs, tag: .tokenProvider, scheduler: scheduler,
                         message: "the token provider did not answer within \(EngineConstants.tokenProviderTimeoutMs / 1000) seconds",

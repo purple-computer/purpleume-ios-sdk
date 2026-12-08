@@ -90,6 +90,13 @@ public actor RoomEngine {
     /// `trackModerationStatus` about tracks of our own that arrived before the `answer` that
     /// tells us their sid; applied when it does (protocol section 4.8). Oldest first.
     var earlyTrackStatus: [TrackModerationStatusMessage] = []
+    /// `moderation {state: "paused"}` about tracks of our own that arrived before the `answer`
+    /// that tells us their sid; applied when it does. A track has an entry here or in
+    /// `earlyTrackStatus`, never both: the later message replaces the earlier one. Oldest first.
+    var earlyModerationPause: [ModerationMessage] = []
+    /// Server mutes (`trackMuted {by: "server"}`) of tracks of our own that arrived before the
+    /// `answer` that tells us their sid, by track sid; applied when it does.
+    var earlyMute: [String: Bool] = [:]
 
     // MARK: Timers
 
@@ -176,7 +183,7 @@ public actor RoomEngine {
         }
         let home = ConnectionInfo(url: Token.regionURL(claims.region), via: .home)
         guard options.edge == .auto, let choose = deps.chooseEndpoints else { return [home] }
-        let list = await choose(claims.region, home.url, options.apiUrl, exclude.map { [$0] } ?? [])
+        let list = await choose(claims.region, home.url, options.apiUrl, exclude.map { [$0] } ?? [], claims.room ?? "")
         // Choosing never makes a connect fail: the home is always there.
         return list.isEmpty ? [home] : list
     }
@@ -433,12 +440,20 @@ public actor RoomEngine {
         for p in Array(participants.values) { dropPublications(p, negotiate: false) }
         // Track sids do not survive; neither does anything said about them.
         earlyTrackStatus.removeAll()
+        earlyModerationPause.removeAll()
+        earlyMute.removeAll()
         for slot in pubSlots {
             if let sid = slot.sid {
                 slot.sid = nil
                 emit(.localTrackUnpublished(sid: sid))
             }
             if slot.deferred.settled { slot.deferred = Deferred<String>() }
+            // The new session's track is a new one: a mute by the server did not come along
+            // (the server tells the new publication if it still holds one). The user's own
+            // mute stands and is sent with the publication.
+            slot.serverMuted = false
+            slot.serverMutedSid = nil
+            slot.media.setEnabled(!slot.userMuted)
         }
         let incoming = Set(joined.participants.map { $0.identity })
         for p in Array(participants.values) where !incoming.contains(p.identity) {

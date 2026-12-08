@@ -25,6 +25,11 @@ public enum CloseAction: Equatable, Sendable {
     case rateLimited
     /// The region is full: slower backoff.
     case capacity
+
+    var isTerminal: Bool {
+        if case .terminal = self { return true }
+        return false
+    }
 }
 
 public enum ClosePolicy {
@@ -50,6 +55,19 @@ public enum ClosePolicy {
         case 4503: return .capacity
         default:
             return (4000...4999).contains(code) ? .terminal(.unknown) : .resume
+        }
+    }
+
+    /// The close code a `kicked` message announces by its reason (protocol, `kicked`): the server
+    /// is done with the participant, so a close that then arrives with another code (a 1006 when
+    /// the socket drops before the close frame) ends the room all the same instead of rejoining.
+    /// An unknown reason counts as `kicked` (4000).
+    public static func closeCode(forKicked reason: String?) -> Int {
+        switch reason {
+        case "room_closed": return 4001
+        case "replaced": return 4003
+        case "account_suspended", "free_allowance_exhausted": return 4403
+        default: return 4000
         }
     }
 

@@ -103,6 +103,10 @@ public class TrackPublication: ObservableObject, Identifiable {
     @Published public internal(set) var muted: Bool
     /// Current moderation state of the track.
     @Published public internal(set) var moderation: TrackModerationState
+    /// Why the account's moderation is paused and when it resumes, if known. Set exactly while
+    /// `moderation` is `.paused`: the track is not analysed (fail mode `open`: it keeps flowing;
+    /// `closed`: the server holds it back), and its views show no blur and no placeholder. What to do with such video is the application's choice.
+    @Published public internal(set) var moderationPause: ModerationPause?
     /// The simulcast layers of a video track, lowest resolution first. `nil` for audio and for
     /// video sent as a single encoding. A hint: read the real size from `VideoView.videoSize`.
     @Published public internal(set) var layers: [TrackLayer]?
@@ -122,6 +126,7 @@ public class TrackPublication: ObservableObject, Identifiable {
         muted = info.muted
         moderation = info.moderation
         moderationAction = info.moderationAction
+        moderationPause = info.moderationPause
         layers = info.layers.isEmpty ? nil : info.layers
     }
 }
@@ -129,7 +134,19 @@ public class TrackPublication: ObservableObject, Identifiable {
 /// A track published by the local participant. `track` is always set: use it for a self-view.
 @MainActor
 public final class LocalTrackPublication: TrackPublication {
+    /// True while the server has muted the track (the REST API, for example a host muting a
+    /// participant). Only the server can lift it: `setMuted(_:muted: false)` throws
+    /// `forbidden` meanwhile. `muted` is true as well.
+    @Published public internal(set) var mutedByServer: Bool
+    /// True while you have muted the track yourself (`LocalParticipant.setMuted`; the SDK also
+    /// mutes the camera for you while the app is in the background). Kept apart from
+    /// `mutedByServer`: you can mute a track the server has muted, and it stays muted when the
+    /// server lifts its mute. `muted` is `mutedByPublisher || mutedByServer`.
+    @Published public internal(set) var mutedByPublisher: Bool
+
     override init(_ info: PublicationInfo) {
+        mutedByServer = info.mutedByServer
+        mutedByPublisher = info.mutedByPublisher
         super.init(info)
     }
 }

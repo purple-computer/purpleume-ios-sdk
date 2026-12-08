@@ -116,17 +116,19 @@ private final class WebSocketServer: @unchecked Sendable {
         connection.receiveMessage { [weak self] data, context, _, error in
             guard let self = self else { return }
             let metadata = context?.protocolMetadata(definition: NWProtocolWebSocket.definition) as? NWProtocolWebSocket.Metadata
+            // The last frame can come together with the error of the connection going away (under load,
+            // the frame and the reset are read at once): keep it before looking at the error.
+            if metadata?.opcode == .text, let data = data, let text = String(data: data, encoding: .utf8) {
+                self.lock.lock()
+                self.frames.append(text)
+                self.lock.unlock()
+            }
             if error != nil || metadata == nil || metadata?.opcode == .close {
                 connection.cancel()
                 self.lock.lock()
                 self.connections[ObjectIdentifier(connection)] = nil
                 self.lock.unlock()
                 return
-            }
-            if metadata?.opcode == .text, let data = data, let text = String(data: data, encoding: .utf8) {
-                self.lock.lock()
-                self.frames.append(text)
-                self.lock.unlock()
             }
             self.receive(connection)
         }

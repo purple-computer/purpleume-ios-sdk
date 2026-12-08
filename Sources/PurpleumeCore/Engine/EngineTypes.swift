@@ -45,8 +45,9 @@ public struct EngineOptions: Sendable {
 }
 
 /// Where to connect in a region, best first, ending with the home: `(region, homeURL, apiUrl,
-/// exclude)`. Never fails; an empty result means the home.
-public typealias EndpointChooser = @Sendable (_ region: String, _ homeURL: URL, _ apiUrl: String, _ exclude: [URL]) async -> [ConnectionInfo]
+/// exclude, room)`, `room` being the token's room name ("" when it has none). Never fails; an
+/// empty result means the home.
+public typealias EndpointChooser = @Sendable (_ region: String, _ homeURL: URL, _ apiUrl: String, _ exclude: [URL], _ room: String) async -> [ConnectionInfo]
 
 /// Everything the engine needs from the outside world.
 public struct EngineDependencies: Sendable {
@@ -154,6 +155,12 @@ public struct PublicationInfo: Equatable, Sendable {
     public let moderationAction: ModerationAction?
     /// Simulcast layers, lowest resolution first. Empty for a single encoding.
     public let layers: [TrackLayer]
+    /// Own publications only: the server holds a mute of the track. Always false for remote ones.
+    public var mutedByServer = false
+    /// Own publications only: the publisher muted the track itself. Always false for remote ones.
+    public var mutedByPublisher = false
+    /// Set exactly while `moderation` is `.paused`.
+    public var moderationPause: ModerationPause? = nil
 }
 
 /// What the engine tells its owner. `identity == nil` means the local participant.
@@ -174,12 +181,19 @@ public enum EngineEvent: Sendable {
     case trackUnpublished(identity: String, sid: String)
     case trackSubscribed(identity: String, sid: String, media: RemoteMediaHandle)
     case trackUnsubscribed(identity: String, sid: String)
+    /// A remote publication was muted or unmuted.
     case trackMuted(identity: String?, sid: String, muted: Bool)
-    /// A `moderation` message: a track was flagged or cleared.
-    case moderation(identity: String?, sid: String, state: ModerationState, category: ModerationCategory, action: ModerationAction, incidentId: String?)
+    /// One of our own publications: `muted` (`byServer || byPublisher`) or who holds the mute
+    /// changed.
+    case localTrackMuted(sid: String, muted: Bool, byServer: Bool, byPublisher: Bool)
+    /// A `moderation` message: a track was flagged or cleared, or the account's moderation was
+    /// paused or resumed. `reason` and `resumesAt` come with `.paused` only; `category` and
+    /// `action` mean nothing with `.paused` / `.resumed` (an empty category and `.notify`).
+    case moderation(identity: String?, sid: String, state: ModerationState, category: ModerationCategory, action: ModerationAction, incidentId: String?, reason: String?, resumesAt: Date?)
     /// The moderation state of a publication changed without a `moderation` message
     /// (availability change, reconcile after resume). Never announced to the application.
-    case publicationModeration(identity: String?, sid: String, state: TrackModerationState, action: ModerationAction?)
+    /// `pause` is set exactly while `state` is `.paused`.
+    case publicationModeration(identity: String?, sid: String, state: TrackModerationState, action: ModerationAction?, pause: ModerationPause?)
     /// A `trackModerationStatus` message: one track stopped being analysed, or is analysed again.
     /// With `state == .unavailable` and `failMode == .closed` the server withholds that track.
     case trackModerationStatus(identity: String?, sid: String, state: TrackModerationState, reason: String?, failMode: ModerationFailMode)
@@ -323,12 +337,22 @@ final class PubSlot {
     var deferred = Deferred<String>()
     /// Set once the server assigned a track sid.
     var sid: String?
-    var muted = false
-    /// The mute in force was made by the server (`trackMuted {by: "server"}`, or `mutedBy` of
-    /// the own track after a resume): only the server can lift it.
-    var mutedByServer = false
+    /// The user muted the track (`setMuted`, or the camera on the way into the background).
+    /// Kept apart from the server's mute: a mute the server lifts leaves the user's in force.
+    var userMuted = false
+    /// The server muted the track (`trackMuted {by: "server"}`, or `mutedBy` of the own track
+    /// after a resume): only the server can lift it.
+    var serverMuted = false
+    /// The track sid the server's mute was last stated for (see `onOwnTrackMuted`).
+    var serverMutedSid: String?
+    /// What the track sends and reports: the user's and the server's mutes together.
+    var muted: Bool { userMuted || serverMuted }
+    /// What `localTrackMuted` last reported, to tell when it changed.
+    var reported: (muted: Bool, byServer: Bool, byPublisher: Bool) = (false, false, false)
     var moderation: TrackModerationState = .off
     var moderationAction: ModerationAction?
+    /// Set exactly while `moderation` is `.paused`.
+    var moderationPause: ModerationPause?
     /// The track is `unavailable` for a reason of its own (`trackModerationStatus`), not because
     /// the whole service is down.
     var unavailableByItself = false
@@ -348,7 +372,7 @@ final class PubSlot {
 
     /// Idle transceivers are only reused for the same kind and the same set of rids: switching
     /// simulcast on or off needs a new transceiver (protocol section 3.2). A single encoding
-    /// scaled down (a screen share larger than the room forwards, O3 KU7) keeps its scale for
+    /// scaled down (a screen share larger than the room forwards) keeps its scale for
     /// life, so it is only reused for the same scale.
     var poolKey: String {
         let rids = encodings.compactMap { $0.rid }.joined(separator: ",")
@@ -367,6 +391,8 @@ final class RemotePub {
     var muted: Bool
     var moderation: TrackModerationState = .off
     var moderationAction: ModerationAction?
+    /// Set exactly while `moderation` is `.paused`.
+    var moderationPause: ModerationPause?
     var layers: [TrackLayer]
     /// True when subscribed, or when a subscription is being established.
     var subscribed = false
@@ -389,7 +415,7 @@ final class RemotePub {
     }
 
     var info: PublicationInfo {
-        PublicationInfo(sid: sid, kind: kind, source: source, muted: muted, moderation: moderation, moderationAction: moderationAction, layers: layers)
+        PublicationInfo(sid: sid, kind: kind, source: source, muted: muted, moderation: moderation, moderationAction: moderationAction, layers: layers, moderationPause: moderationPause)
     }
 
     /// The quality asked of the server: the application's, lowered by adaptive stream.
@@ -461,6 +487,6 @@ enum EngineConstants {
     static let networkProbeMs = 3_000
     /// `trackModerationStatus` messages kept for tracks of our own whose sid is not known yet.
     static let maxEarlyTrackStatus = 8
-    /// How long a reconnect waits for `tokenProvider` before counting it as failed (O3 MB14).
+    /// How long a reconnect waits for `tokenProvider` before counting it as failed.
     static let tokenProviderTimeoutMs = 10_000
 }

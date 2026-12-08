@@ -19,12 +19,12 @@ The first published version supports the region `global`: a token for `global` c
 ## Install
 
 In Xcode: *File > Add Package Dependencies...*, enter
-`https://github.com/purple-computer/purpleume-ios-sdk` and choose *Exact Version* `0.1.0-beta.3`.
+`https://github.com/purple-computer/purpleume-ios-sdk` and choose *Exact Version* `0.1.0-beta.4`.
 Or in `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/purple-computer/purpleume-ios-sdk", exact: "0.1.0-beta.3"),
+    .package(url: "https://github.com/purple-computer/purpleume-ios-sdk", exact: "0.1.0-beta.4"),
 ],
 targets: [
     .target(name: "MyApp", dependencies: [
@@ -106,7 +106,8 @@ Remote audio needs no view: it plays as soon as its track is subscribed.
 | `localParticipant.publishTrack(track, {source})` | `localParticipant.publish(track:source:options:)` (takes an `RTCMediaStreamTrack`) |
 | `unpublish`, `setMuted` | `unpublish(_:)` / `unpublish(source:)`, `setMuted(_:muted:)` / `setMuted(source:muted:)` |
 | `publication.subscribe() / unsubscribe() / setQuality() / setPriority()` | same names |
-| `publication.paused / quality / priority / layers / moderation / muted` | same names |
+| `publication.paused / quality / priority / layers / moderation / moderationPause / muted` | same names |
+| `localPublication.mutedByServer / mutedByPublisher` | same names |
 | `track.attach(element)` | `videoView.track = track` (or `track.attach(view)`), `TrackVideoView(track:)` |
 | `PurpleumeError.code` (`"not_connected"`, ...) | `PurpleumeError.code.rawValue` is the same string |
 | `getToken` | `ConnectOptions.tokenProvider` |
@@ -129,6 +130,20 @@ try await room.localParticipant.setMuted(source: .camera, muted: true) // stays 
 ```
 
 The simulator has no camera: `publishCamera()` throws `deviceNotFound` there.
+
+### Muted by you, muted by the server
+
+A host can mute a participant through the REST API. Your own publication keeps the two mutes
+apart: `mutedByServer` is the server's, `mutedByPublisher` is yours (`setMuted`, and the camera
+the SDK mutes while the app is in the background), and `muted` is true while either is.
+
+- While the server mutes a track, `setMuted(..., muted: false)` throws `forbidden` and changes
+  nothing: only the server lifts its mute. Muting it yourself is allowed.
+- When the server lifts its mute, a track you muted yourself stays muted until you unmute it.
+- After a reconnect without resume (a new session) the server tells the new publication again
+  if it still mutes the source; the SDK never turns the server's mute into yours.
+- `RoomEvent.trackMuted` also fires for your own publications when only who holds the mute
+  changes.
 
 ### Simulcast
 
@@ -275,12 +290,49 @@ Video can be analysed server-side. The SDK applies what the server announces:
 | flagged with `block` | The server stops forwarding the track; its `VideoView`s show the placeholder (`VideoView.placeholderContent`) until the flag is cleared, the local preview included |
 | flagged with `disconnect` | Enforced by the server; you get the event, then the participant leaves |
 | A track cannot be analysed and the project's fail mode is `closed` | The track's `VideoView`s show a placeholder (`VideoView.placeholderContent`) until it is analysed again |
+| A track is no longer moderated (`trackModerationStatus` with `off`, after a change of the project's moderation settings) | `publication.moderation` is `.off`, any blur or placeholder is removed, `trackModerationStatus` event |
+| The account's moderation is paused (`moderation` with state `paused`) | `publication.moderation` is `.paused` and `publication.moderationPause` holds `reason` and `resumesAt`; `moderation` event with `state: .paused`, `reason`, `resumesAt`. No video is analysed: with fail mode `open` it keeps flowing, with `closed` the server holds it back. No blur and no placeholder |
+| It resumed (`moderation` with state `resumed`) | `publication.moderation` is `.clear`, `moderationPause` is `nil`; `moderation` event with `state: .resumed` |
+| Moderation moved to another region | `room.moderationStatus.processedIn` changes, `moderationStatus` event |
+| Moderation was requested but is not applied to your video | `localParticipant.unmoderatedReason` is set and `videoModerated` is false: tell the user |
 
 `autoBlur: false` turns off only the blur. The placeholder for `block` and for a track that is
 not analysed under fail mode `closed` is always shown, whatever `autoBlur` says; Web and Android
 follow the same rule.
-| Moderation moved to another region | `room.moderationStatus.processedIn` changes, `moderationStatus` event |
-| Moderation was requested but is not applied to your video | `localParticipant.unmoderatedReason` is set and `videoModerated` is false: tell the user |
+
+### When the account's moderation is paused
+
+On the Free plan moderation has a monthly limit. When the account reaches it, uses up its free
+allowance, or while its sign-up is under review, the moderation of all its rooms is paused:
+no video is analysed (with fail mode `open` it keeps flowing, with `closed` the server holds it
+back). Each moderated video track gets the `moderation` event:
+
+```swift
+for await event in room.events {
+    if case .moderation(_, let publication, let state, _, _, _, let reason, let resumesAt) = event {
+        switch state {
+        case .paused:
+            // reason: "quota" (free moderation minutes used up) or "review"; resumesAt: a Date or nil
+            holdBackFromPublicView(publication, reason: reason, until: resumesAt)
+        case .resumed:
+            releaseHold(publication) // analysed again; publication.moderation is .clear
+        default:
+            break
+        }
+    }
+}
+```
+
+`category` and `action` carry nothing with `.paused` / `.resumed`. Treat a `reason` other than
+`"quota"` and `"review"` as opaque. A participant who joins during a pause sees
+`publication.moderation == .paused` (and `moderationPause`) on the remote tracks without an
+event. `moderationStatus` does not change a paused track. A track that was flagged when the
+pause began stays flagged until a verdict after the resume clears it. What to do with video that
+is not analysed is your choice; the safe side is to stop showing it to people who did not choose
+to see it, or to show a notice that it is not being checked.
+
+`RoomEvent.moderation` gained `reason` and `resumesAt` (since `0.1.0-beta.4`): a
+`switch` that binds every value needs two more patterns.
 
 ## Limits
 

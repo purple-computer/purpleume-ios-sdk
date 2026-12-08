@@ -42,8 +42,8 @@ public final class Room: ObservableObject {
             makePeer: { try WebRTCRuntime.makePeer(iceServers: $0) },
             scheduler: SystemScheduler(),
             logger: logger,
-            chooseEndpoints: { region, homeURL, apiUrl, exclude in
-                await EdgeChooser.shared.choose(region: region, homeURL: homeURL, apiUrl: apiUrl, exclude: exclude)
+            chooseEndpoints: { region, homeURL, apiUrl, exclude, room in
+                await EdgeChooser.shared.choose(region: region, homeURL: homeURL, apiUrl: apiUrl, exclude: exclude, room: room)
             })
         let engine = try RoomEngine(token: token, options: engineOptions, dependencies: dependencies)
         let connection = await engine.connectionInfo
@@ -130,7 +130,7 @@ public final class Room: ObservableObject {
     private let dropWarning: EventDropWarning
 
     private var cameraCapture: CameraCapture?
-    /// Sources whose `publish*` is in progress (O3 MB10).
+    /// Sources whose `publish*` is in progress.
     private var publishing = PublishClaims()
     private var screenCapture: ScreenCapture?
     private var cameraMutedForBackground = false
@@ -174,7 +174,7 @@ public final class Room: ObservableObject {
     public var events: AsyncStream<RoomEvent> {
         let id = UUID()
         var captured: AsyncStream<RoomEvent>.Continuation!
-        // Bounded like Android's (O3 MB9): a consumer that stops reading loses the oldest
+        // Bounded like Android's: a consumer that stops reading loses the oldest
         // events, with one warning, instead of growing the buffer for ever.
         let stream = AsyncStream<RoomEvent>(bufferingPolicy: .bufferingNewest(EventDropWarning.buffered)) { captured = $0 }
         let continuation: AsyncStream<RoomEvent>.Continuation = captured
@@ -451,18 +451,33 @@ public final class Room: ObservableObject {
             pub.muted = muted
             tell(.trackMuted(participant: p, publication: pub, muted: muted))
 
-        case .moderation(let identity, let trackSid, let moderationState, let category, let action, let incidentId):
+        case .localTrackMuted(let trackSid, let muted, let byServer, let byPublisher):
+            guard let pub = localParticipant.publications[trackSid] else { break }
+            pub.mutedByServer = byServer
+            pub.mutedByPublisher = byPublisher
+            pub.muted = muted
+            tell(.trackMuted(participant: localParticipant, publication: pub, muted: muted))
+
+        case .moderation(let identity, let trackSid, let moderationState, let category, let action, let incidentId, let reason, let resumesAt):
             guard let p = participant(identity), let pub = publication(identity, trackSid) else { break }
-            pub.moderation = moderationState == .flagged ? .flagged : .clear
+            switch moderationState {
+            case .flagged: pub.moderation = .flagged
+            case .clear, .resumed: pub.moderation = .clear
+            case .paused: pub.moderation = .paused
+            }
             pub.moderationAction = moderationState == .flagged ? action : nil
+            pub.moderationPause = moderationState == .paused ? ModerationPause(reason: reason ?? "", resumesAt: resumesAt) : nil
             pub.trackFailMode = nil
             refreshOverlays(pub)
-            tell(.moderation(participant: p, publication: pub, state: moderationState, category: category, action: action, incidentId: incidentId))
+            tell(.moderation(
+                participant: p, publication: pub, state: moderationState, category: category, action: action,
+                incidentId: incidentId, reason: reason, resumesAt: resumesAt))
 
-        case .publicationModeration(let identity, let trackSid, let moderationState, let action):
+        case .publicationModeration(let identity, let trackSid, let moderationState, let action, let pause):
             guard let pub = publication(identity, trackSid) else { break }
             pub.moderation = moderationState
             pub.moderationAction = action
+            pub.moderationPause = pause
             pub.trackFailMode = nil
             refreshOverlays(pub)
 
@@ -470,6 +485,7 @@ public final class Room: ObservableObject {
             guard let p = participant(identity), let pub = publication(identity, trackSid) else { break }
             pub.moderation = moderationState
             if moderationState != .flagged { pub.moderationAction = nil }
+            pub.moderationPause = nil
             // The fail mode applies to this track only, for as long as it is unavailable.
             pub.trackFailMode = moderationState == .unavailable ? failMode : nil
             refreshOverlays(pub)
@@ -624,7 +640,7 @@ public final class Room: ObservableObject {
             // Fail before the camera starts when the room cannot take the publication.
             try await engine.preflightPublish(source: .camera, kind: .video)
             // A second call while the first is still starting is refused here, before it can
-            // start a capture of its own and, failing, clear the first one's (O3 MB10).
+            // start a capture of its own and, failing, clear the first one's.
             try publishing.claim(.camera, kind: .video)
             defer { publishing.release(.camera) }
             guard await CaptureAuthorization.request(.video) else {
@@ -704,7 +720,7 @@ public final class Room: ObservableObject {
 
     /// ReplayKit stopped by itself (the user ended it from the status bar or Control Center, a
     /// phone call, the system): take the publication down, as on Android, rather than leave a
-    /// frozen picture published (O3 MB18).
+    /// frozen picture published.
     private func screenCaptureEnded(_ capture: ScreenCapture) async {
         guard screenCapture === capture, state != .disconnected,
               localParticipant.getPublication(.screen) != nil else { return }
@@ -813,7 +829,9 @@ public final class Room: ObservableObject {
         guard state != .disconnected, let capture = cameraCapture,
               let pub = localParticipant.getPublication(.camera) else { return }
         await capture.pause()
-        if !pub.muted {
+        // Muting is allowed while the server mutes the track too: the server keeps it as the
+        // publisher's mute, so the camera stays muted if the server lifts its own meanwhile.
+        if !pub.mutedByPublisher {
             cameraMutedForBackground = true
             _ = try? await engine.setMuted(.source(.camera), muted: true)
         }
@@ -835,7 +853,9 @@ public final class Room: ObservableObject {
         }
         if cameraMutedForBackground {
             cameraMutedForBackground = false
-            _ = try? await engine.setMuted(.source(.camera), muted: false)
+            // While the server mutes the camera only our side is dropped: the server would
+            // refuse the unmute, and the SDK says it once the server lifts its own mute.
+            _ = try? await engine.liftOwnMute(.source(.camera))
         }
     }
 }

@@ -3,7 +3,7 @@ import Foundation
 // Small pieces of logic that the iOS-only layer (PurpleumeRTC) relies on, kept here so that
 // `swift test` on a Mac can exercise them.
 
-/// Which video codecs a transceiver offers, and in which order (O3 MB2).
+/// Which video codecs a transceiver offers, and in which order.
 ///
 /// The same rule as the Android SDK (`android/WebRtc.kt`): VP8 and H.264 with their retransmission
 /// and FEC companions, VP8 first. Every receive section of an offer lists the codecs it accepts,
@@ -23,7 +23,7 @@ public enum VideoCodecPreference {
     }
 }
 
-/// Wait for `operation` at most `ms` (O3 MB14). On time out throws `timeout`, and the operation
+/// Wait for `operation` at most `ms`. On time out throws `timeout`, and the operation
 /// is left to finish on its own: it is cancelled, but an operation that ignores cancellation
 /// (an application's token provider, say) cannot hold the caller.
 public func withDeadline<T: Sendable>(
@@ -107,7 +107,7 @@ private final class DeadlineRace<T>: @unchecked Sendable {
     }
 }
 
-/// The sources with a publish in progress (O3 MB10). A second `publishCamera` while the first
+/// The sources with a publish in progress. A second `publishCamera` while the first
 /// is still starting the camera is refused, so that the loser cannot take the winner's capture
 /// down with it.
 public struct PublishClaims: Sendable {
@@ -131,7 +131,7 @@ public struct PublishClaims: Sendable {
     }
 }
 
-/// How many rooms of the process use the audio session (O3 MB16). The session is activated by
+/// How many rooms of the process use the audio session. The session is activated by
 /// the first and deactivated by the last, so that leaving one room does not silence another.
 public final class AudioSessionUsers: @unchecked Sendable {
     public static let shared = AudioSessionUsers()
@@ -165,8 +165,8 @@ public final class AudioSessionUsers: @unchecked Sendable {
     }
 }
 
-/// Events kept for a consumer that does not keep up, and the warning when some are lost
-/// (O3 MB9). The same bound as the Android SDK: 256, the oldest dropped first.
+/// Events kept for a consumer that does not keep up, and the warning when some are lost.
+/// The same bound as the Android SDK: 256, the oldest dropped first.
 public final class EventDropWarning: @unchecked Sendable {
     /// Events kept per consumer, and before the first consumer.
     public static let buffered = 256

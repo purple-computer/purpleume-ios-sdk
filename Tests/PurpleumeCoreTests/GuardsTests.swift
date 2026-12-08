@@ -2,7 +2,7 @@ import Foundation
 import XCTest
 @testable import PurpleumeCore
 
-// The pieces of logic behind O3 MB2, MB9, MB10, MB14 and MB16 that PurpleumeRTC uses.
+// The pieces of logic behind the codec order, the bounded event queue, the publish guard, the token timeout and the shared audio session that PurpleumeRTC uses.
 
 final class VideoCodecPreferenceTests: XCTestCase {
     func testKeepsVP8AndH264WithTheirCompanionsVP8First() {

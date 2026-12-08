@@ -105,12 +105,17 @@ public struct EdgeInfo: Equatable, Sendable {
     public let rtcUrl: String
     /// Endpoint for `measureRtt`.
     public let pingUrl: String
+    /// Location of the edge, e.g. `"nrt"`, when the server lists one. Several edges may share a
+    /// location; the participants of one room are placed on the same edge of a location.
+    /// `nil` (older servers): the edge is a location of its own.
+    public let pop: String?
 
-    public init(id: String, name: String, rtcUrl: String, pingUrl: String) {
+    public init(id: String, name: String, rtcUrl: String, pingUrl: String, pop: String? = nil) {
         self.id = id
         self.name = name
         self.rtcUrl = rtcUrl
         self.pingUrl = pingUrl
+        self.pop = (pop?.isEmpty ?? true) ? nil : pop
     }
 }
 
@@ -382,7 +387,8 @@ private func parseEdge(_ raw: Any) -> EdgeInfo? {
           let pingUrl = e["pingUrl"] as? String, !pingUrl.isEmpty else { return nil }
     // The server lists available edges only; anything else it may add later is not usable.
     if let status = e["status"], !(status is NSNull), (status as? String) != "available" { return nil }
-    return EdgeInfo(id: id, name: e["name"] as? String ?? id, rtcUrl: rtcUrl, pingUrl: pingUrl)
+    // Older servers send no pop: the edge is then a location of its own.
+    return EdgeInfo(id: id, name: e["name"] as? String ?? id, rtcUrl: rtcUrl, pingUrl: pingUrl, pop: e["pop"] as? String)
 }
 
 private func trimTrailingSlashes(_ s: String) -> String {

@@ -130,16 +130,19 @@ public final class LocalParticipant: Participant {
     }
 
     /// Mute or unmute one publication. A muted track stays published but sends no media, and
-    /// the camera or microphone indicator stays on.
+    /// the camera or microphone indicator stays on. You can mute a track the server has muted
+    /// (`mutedByServer`); it then stays muted when the server lifts its mute.
     ///
-    /// - Throws: `PurpleumeError` `notConnected`.
+    /// - Throws: `PurpleumeError` `notConnected`; `forbidden` when unmuting a track the server
+    ///   has muted (`LocalTrackPublication.mutedByServer`), and nothing changes.
     public func setMuted(_ publication: LocalTrackPublication, muted: Bool) async throws {
         try await requireRoom().setMuted(.sid(publication.sid), muted: muted)
     }
 
     /// Mute or unmute every publication with the given source. No-op when nothing matches.
     ///
-    /// - Throws: `PurpleumeError` `notConnected`.
+    /// - Throws: `PurpleumeError` `notConnected`; `forbidden` when unmuting while the server
+    ///   has muted one of them, and nothing changes.
     public func setMuted(source: TrackSource, muted: Bool) async throws {
         try await requireRoom().setMuted(.source(source), muted: muted)
     }

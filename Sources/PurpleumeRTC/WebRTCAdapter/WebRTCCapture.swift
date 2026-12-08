@@ -202,7 +202,7 @@ final class ScreenCapture: @unchecked Sendable {
     private var watch: NSKeyValueObservation?
     private var _onEnded: (@Sendable () -> Void)?
 
-    /// Called once when the capture stops without the SDK stopping it (O3 MB18).
+    /// Called once when the capture stops without the SDK stopping it.
     var onEnded: (@Sendable () -> Void)? {
         get { lock.lock(); defer { lock.unlock() }; return _onEnded }
         set { lock.lock(); _onEnded = newValue; lock.unlock() }

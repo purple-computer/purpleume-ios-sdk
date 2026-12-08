@@ -55,7 +55,7 @@ public final class AudioSessionController: ObservableObject {
                 Task { @MainActor in onEvent(.audioInterruption(began: began)) }
             })
         guard options.manageSession, !active else { return }
-        // One audio session for the process, shared by every room (O3 MB16): the first room
+        // One audio session for the process, shared by every room: the first room
         // configures and activates it, the others use it as it is.
         guard AudioSessionUsers.shared.acquire() else {
             active = true

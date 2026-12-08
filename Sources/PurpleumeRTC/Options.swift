@@ -79,12 +79,16 @@ public struct ConnectOptions: Sendable {
     /// `.auto`, before connecting the SDK looks up the region (`listRegions`) and measures the
     /// round-trip time to each edge and each core in parallel, for at most about 1.5 s. It
     /// connects to the edge with the best score (median round-trip time plus 0.5 ms per percent
-    /// of reported load), avoiding edges at 90 % load or more. Only when no edge answers does it
+    /// of reported load), avoiding edges at 90 % load or more. When several edges share a location
+    /// (`EdgeInfo.pop`), it takes the location with the best score and, inside it, the edge the
+    /// token's room is placed on, so that every participant of a room meets on the same edge
+    /// (without a room name, the best score there too). Only when no edge answers does it
     /// connect to the core with the lowest round-trip time; without cores (older servers) or when
     /// none answers either, to the region's URL (`rtcUrl`, else the one derived from the token).
     /// When an endpoint cannot be reached or is unavailable before the room is joined, the next
     /// one is tried: the other edges, then the cores, then the region's URL. A lookup that fails
-    /// means the region's URL. A choice of an edge is remembered for about a minute per region.
+    /// means the region's URL. When an edge is chosen, the measurements are remembered for about
+    /// a minute per region.
     ///
     /// A room connected through an edge stays on it: when the room moves between cores, the edge
     /// follows it and the connection is kept. A room connected to a core directly chooses again

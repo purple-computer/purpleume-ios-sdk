@@ -205,8 +205,8 @@ final class WebRTCPeerConnection: NSObject, PeerConnectionAdapter, RTCPeerConnec
         return register(transceiver)
     }
 
-    /// Offer only VP8 and H.264 (with RTX, RED and FEC), VP8 first: `VideoCodecPreference`
-    /// (O3 MB2). Without it every section lists every codec the factory knows, and a large
+    /// Offer only VP8 and H.264 (with RTX, RED and FEC), VP8 first: `VideoCodecPreference`.
+    /// Without it every section lists every codec the factory knows, and a large
     /// room's offer can go over the server's 64 KiB limit for one message.
     private func preferCodecs(_ transceiver: RTCRtpTransceiver, send: Bool) {
         let factory = WebRTCRuntime.factory

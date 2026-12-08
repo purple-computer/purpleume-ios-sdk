@@ -701,6 +701,19 @@ final class WireTests: XCTestCase {
         XCTAssertEqual(mod.state, "flagged")
         XCTAssertEqual(mod.action, "blur")
         XCTAssertEqual(mod.incidentId, "inc_01JCM4TE0G3K6P9R2V5X8Z1A4D")
+        XCTAssertNil(mod.reason)
+        let pause = try XCTUnwrap(try parse("moderation_2").decode(ModerationMessage.self))
+        XCTAssertEqual(pause.state, "paused")
+        XCTAssertEqual(pause.reason, "quota")
+        XCTAssertEqual(pause.resumesAt, "2027-01-07T00:00:00Z")
+        XCTAssertNil(pause.category)
+        XCTAssertNil(pause.action)
+        XCTAssertEqual(ModerationPause.date(pause.resumesAt), ISO8601DateFormatter().date(from: "2027-01-07T00:00:00Z"))
+        XCTAssertEqual(ModerationPause.date("2027-01-07T00:00:00.250Z")?.timeIntervalSince1970, ModerationPause.date(pause.resumesAt).map { $0.timeIntervalSince1970 + 0.25 })
+        XCTAssertNil(ModerationPause.date("next month"))
+        let resume = try XCTUnwrap(try parse("moderation_3").decode(ModerationMessage.self))
+        XCTAssertEqual(resume.state, "resumed")
+        XCTAssertNil(resume.reason)
 
         let status = try XCTUnwrap(try parse("moderationStatus").decode(ModerationStatusMessage.self))
         XCTAssertEqual(status.available, false)
@@ -1050,6 +1063,15 @@ final class RttTests: XCTestCase {
         XCTAssertEqual(regions[1].status, .unavailable)
         XCTAssertEqual(regions[1].moderationMode, .remote)
         XCTAssertEqual(regions[1].moderationProcessedIn, "sjc")
+    }
+
+    func testListRegionsReadsTheLocationOfEachEdge() async throws {
+        let body = """
+        {"data":[{"id":"global","status":"available","pingUrl":"https://sjc.rtc.purpleume.com/ping","moderation":{"mode":"local"},"edges":[        {"id":"nrt1","pop":"nrt","rtcUrl":"wss://nrt1.rtc.purpleume.com/rtc","pingUrl":"https://nrt1.rtc.purpleume.com/ping"},        {"id":"sin1","pop":"","rtcUrl":"wss://sin1.rtc.purpleume.com/rtc","pingUrl":"https://sin1.rtc.purpleume.com/ping"},        {"id":"lax1","rtcUrl":"wss://lax1.rtc.purpleume.com/rtc","pingUrl":"https://lax1.rtc.purpleume.com/ping"}]}]}
+        """
+        let regions = try await listRegions(options: ListRegionsOptions(fetcher: ScriptedFetcher([.body(body)])))
+        // An empty or missing pop (older servers): the edge is a location of its own.
+        XCTAssertEqual(regions.first?.edges.map { $0.pop }, ["nrt", nil, nil])
     }
 
     func testListRegionsReadsTheCoresOfTheGlobalEntry() async throws {

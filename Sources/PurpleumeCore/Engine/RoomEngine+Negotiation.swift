@@ -397,18 +397,28 @@ extension RoomEngine {
             slot.moderation = .off
         }
         slot.moderationAction = nil
+        slot.moderationPause = nil
         // A new track on the server: nothing said about the old one applies to it.
         slot.unavailableByItself = false
         slot.trackStatus = nil
-        slot.mutedByServer = false
-        // A track muted before a rejoin stays muted: the new server session does not know.
-        if slot.muted, let signal = signal { send(signal, MuteRequest(trackSid: sid, muted: true)) }
+        // A server mute did not come along to the new track: the server tells the new
+        // publication if it still holds one, and that message may have overtaken the answer.
+        // The user's own mute stands.
+        slot.serverMuted = false
+        slot.serverMutedSid = nil
+        applyEarlyMute(slot)
+        applyMute(slot, emit: false)
+        // A track the user muted before a rejoin stays muted: the new server session does not know.
+        if slot.userMuted, let signal = signal { send(signal, MuteRequest(trackSid: sid, muted: true)) }
         let info = PublicationInfo(
             sid: sid, kind: slot.kind, source: slot.source, muted: slot.muted,
-            moderation: slot.moderation, moderationAction: nil, layers: slot.layers)
+            moderation: slot.moderation, moderationAction: nil, layers: slot.layers,
+            mutedByServer: slot.serverMuted, mutedByPublisher: slot.userMuted)
         emit(.localTrackPublished(info, media: slot.media))
         // A `trackModerationStatus` for this track may have overtaken the answer (section 4.8).
         applyEarlyTrackStatus(slot)
+        // So may a pause of the account's moderation.
+        applyEarlyModerationPause(slot)
         slot.deferred.resolve(sid)
     }
 

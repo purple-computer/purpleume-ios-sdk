@@ -28,7 +28,7 @@ extension RoomEngine {
         guard kind == .video else { return ([], []) }
         let limit = request.source == .camera ? (limits.maxCameraBitrate ?? 0) : (limits.maxScreenBitrate ?? 0)
         let hasSize = request.width > 0 && request.height > 0
-        // A screen share larger than the room forwards is scaled down by the encoder (O3 KU7).
+        // A screen share larger than the room forwards is scaled down by the encoder.
         // A room without `maxResolution` (a server that predates it) is not scaled.
         let scale = request.source == .screen
             ? MediaMath.screenScaleDown(width: request.width, height: request.height, maxResolution: limits.maxResolution)
@@ -157,25 +157,69 @@ extension RoomEngine {
 
     /// Mute or unmute one publication, or every publication with the given source. A muted
     /// track stays published but sends no media. No-op when nothing matches.
+    ///
+    /// Muting is always allowed, also while the server mutes the track: the user's mute then
+    /// outlasts the server's. Only the server lifts its own mute (protocol section 4.5): an
+    /// unmute of a track the server mutes is refused with `forbidden` before anything changes,
+    /// so no media leaves for the round trip to the server's refusal.
     @discardableResult
     public func setMuted(_ target: PublicationTarget, muted want: Bool) throws -> Int {
         guard state == .connected else { throw notConnected() }
-        for slot in matching(target) where slot.muted != want {
-            slot.muted = want
-            // Stop sending as well: the capture indicator stays on, but no media leaves.
-            slot.media.setEnabled(!want)
-            guard let sid = slot.sid else { continue } // Sent once the publication is established.
-            if let signal = signal {
-                let id = send(signal, MuteRequest(trackSid: sid, muted: want))
-                pendingMutes[id] = (slot.id, !want)
-                // `mute` has no success reply; forget old entries instead of waiting forever.
-                if pendingMutes.count > 32, let oldest = pendingMutes.keys.min() {
-                    pendingMutes.removeValue(forKey: oldest)
-                }
-            }
-            emit(.trackMuted(identity: nil, sid: sid, muted: want))
+        let slots = matching(target)
+        if !want && slots.contains(where: { $0.serverMuted }) {
+            throw PurpleumeError(.forbidden, "the server muted this track; only the server can unmute it", retryable: false)
         }
+        for slot in slots where slot.userMuted != want { setUserMute(slot, want) }
         return seq
+    }
+
+    /// Change the user's mute of one of our tracks and tell the server.
+    private func setUserMute(_ slot: PubSlot, _ want: Bool) {
+        slot.userMuted = want
+        applyMute(slot)
+        guard let sid = slot.sid else { return } // Sent once the publication is established.
+        if let signal = signal {
+            let id = send(signal, MuteRequest(trackSid: sid, muted: want))
+            pendingMutes[id] = (slot.id, !want)
+            // `mute` has no success reply; forget old entries instead of waiting forever.
+            if pendingMutes.count > 32, let oldest = pendingMutes.keys.min() {
+                pendingMutes.removeValue(forKey: oldest)
+            }
+        }
+    }
+
+    /// Make one of our tracks send, and report, what the user's and the server's mutes together
+    /// call for. `localTrackMuted` is emitted when `muted` or who holds the mute changed.
+    func applyMute(_ slot: PubSlot, emit report: Bool = true) {
+        // Stop sending as well: the capture indicator stays on, but no media leaves.
+        slot.media.setEnabled(!slot.muted)
+        guard let sid = slot.sid else { return }
+        let now = (muted: slot.muted, byServer: slot.serverMuted, byPublisher: slot.userMuted)
+        let changed = now != slot.reported
+        slot.reported = now
+        if changed && report {
+            emit(.localTrackMuted(sid: sid, muted: now.muted, byServer: now.byServer, byPublisher: now.byPublisher))
+        }
+    }
+
+    /// Lift what the SDK itself muted for the user (the camera on the way into the background).
+    /// While the server mutes the track only the user's side is dropped, without telling the
+    /// server: the server would refuse, and when it lifts its own mute the SDK says the unmute
+    /// then. Returns whether a track was unmuted.
+    @discardableResult
+    public func liftOwnMute(_ target: PublicationTarget) throws -> Bool {
+        guard state == .connected else { throw notConnected() }
+        var unmuted = false
+        for slot in matching(target) where slot.userMuted {
+            if slot.serverMuted {
+                slot.userMuted = false
+                applyMute(slot)
+            } else {
+                setUserMute(slot, false)
+                unmuted = true
+            }
+        }
+        return unmuted
     }
 
     // MARK: - Subscribing
@@ -359,6 +403,7 @@ extension RoomEngine {
         let pub = RemotePub(sid: t.sid, kind: typed.kind, source: typed.source, muted: t.muted == true, layers: t.layers ?? [])
         pub.moderation = TrackModerationState(wire: t.moderation)
         pub.moderationAction = pub.moderation == .flagged ? ModerationAction(wire: t.moderationAction) : nil
+        pub.moderationPause = ModerationPause.of(pub.moderation, t.moderationPause)
         if let quality = quality { pub.quality = quality }
         if let priority = priority { pub.priority = priority }
         p.pubs[pub.sid] = pub
@@ -389,10 +434,12 @@ extension RoomEngine {
     func setWireModeration(_ p: RemotePart, _ pub: RemotePub, _ t: WireTrack) {
         let state = TrackModerationState(wire: t.moderation)
         let action: ModerationAction? = state == .flagged ? ModerationAction(wire: t.moderationAction) : nil
-        guard pub.moderation != state || pub.moderationAction != action else { return }
+        let pause = ModerationPause.of(state, t.moderationPause)
+        guard pub.moderation != state || pub.moderationAction != action || pub.moderationPause != pause else { return }
         if state != .unavailable { pub.unavailableByItself = false }
         pub.moderation = state
         pub.moderationAction = action
-        emit(.publicationModeration(identity: p.identity, sid: pub.sid, state: state, action: action))
+        pub.moderationPause = pause
+        emit(.publicationModeration(identity: p.identity, sid: pub.sid, state: state, action: action, pause: pause))
     }
 }

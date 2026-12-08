@@ -314,6 +314,43 @@ final class EdgeChooserTests: XCTestCase {
 }
 
 /// Collects the arguments the engine passed to its endpoint chooser.
+/// Two edges in one location (nrt1 = e1, nrt2 = e2), as several edges of a pop are listed.
+private func oneLocation() -> RegionInfo {
+    let base = region()
+    return RegionInfo(
+        id: "sjc", name: base.name, status: .available, pingUrl: base.pingUrl, moderationMode: .local,
+        moderationProcessedIn: nil, rtcUrl: base.rtcUrl,
+        edges: [
+            EdgeInfo(id: "nrt1", name: "nrt1", rtcUrl: listed(e1URL), pingUrl: pings[e1URL.absoluteString]!, pop: "nrt"),
+            EdgeInfo(id: "nrt2", name: "nrt2", rtcUrl: listed(e2URL), pingUrl: pings[e2URL.absoluteString]!, pop: "nrt"),
+        ])
+}
+
+final class EdgePlacementChooserTests: XCTestCase {
+    func testTheParticipantsOfARoomMeetOnOneEdgeOfALocation() async {
+        let net = Network([e1URL: .ok(30), e2URL: .ok(10)], regions: [oneLocation()])
+        func choose(_ room: String) async -> [String] {
+            urls(await net.chooser.choose(region: "sjc", homeURL: homeURL, apiUrl: purpleumeDefaultAPIURL, room: room))
+        }
+        // No room: by score. "lobby" weighs more on nrt1, "会議室" on nrt2 (edge_placement_vectors.json).
+        let byScore = await choose("")
+        XCTAssertEqual(byScore, [e2URL, e1URL, homeURL].map { $0.absoluteString })
+        let lobby = await choose("lobby")
+        XCTAssertEqual(lobby, [e1URL, e2URL, homeURL].map { $0.absoluteString })
+        let other = await choose("会議室")
+        XCTAssertEqual(other, [e2URL, e1URL, homeURL].map { $0.absoluteString })
+        // The measurements are remembered for the region; the order is made for each room.
+        XCTAssertEqual(net.measured.count, 2)
+        XCTAssertEqual(net.listedCount, 1)
+    }
+
+    func testEdgesWithoutALocationAreOrderedByScoreWhateverTheRoom() async {
+        let net = Network([e1URL: .ok(30), e2URL: .ok(10)])
+        let list = await net.chooser.choose(region: "sjc", homeURL: homeURL, apiUrl: purpleumeDefaultAPIURL, room: "lobby")
+        XCTAssertEqual(urls(list), [e2URL, e1URL, homeURL].map { $0.absoluteString })
+    }
+}
+
 private final class ChooserCalls: @unchecked Sendable {
     private let lock = NSLock()
     private var _excludes: [[URL]] = []
@@ -343,9 +380,10 @@ final class EdgeEngineTests: EngineTestCase {
 
     func testConnectsToTheChosenEdgeAndReportsIt() async throws {
         let calls = ChooserCalls()
-        try makeEdgeEngine(chooser: { region, home, api, exclude in
+        try makeEdgeEngine(chooser: { region, home, api, exclude, room in
             calls.record(exclude)
             XCTAssertEqual(region, "sjc")
+            XCTAssertEqual(room, "standup")
             XCTAssertEqual(home.absoluteString, homeURL.absoluteString)
             XCTAssertEqual(api, purpleumeDefaultAPIURL)
             return [ConnectionInfo(url: e1URL, via: .edge, edgeId: "sjc-e1", rttMs: 20), ConnectionInfo(url: homeURL, via: .home)]
@@ -367,7 +405,7 @@ final class EdgeEngineTests: EngineTestCase {
 
     func testEdgeOffConnectsToTheHomeWithoutChoosing() async throws {
         let calls = ChooserCalls()
-        let chooser: EndpointChooser = { _, _, _, exclude in
+        let chooser: EndpointChooser = { _, _, _, exclude, _ in
             calls.record(exclude)
             return [ConnectionInfo(url: e1URL, via: .edge, edgeId: "sjc-e1")]
         }
@@ -384,7 +422,7 @@ final class EdgeEngineTests: EngineTestCase {
 
     func testOnAnEdgeADropIsResumedOnTheSameEdgeWithoutChoosingAgain() async throws {
         let calls = ChooserCalls()
-        try makeEdgeEngine(chooser: { _, _, _, exclude in
+        try makeEdgeEngine(chooser: { _, _, _, exclude, _ in
             calls.record(exclude)
             return [ConnectionInfo(url: e1URL, via: .edge, edgeId: "sjc-e1", rttMs: 20), ConnectionInfo(url: c2URL, via: .core, rttMs: 30, coreId: "ams")]
         })
@@ -405,7 +443,7 @@ final class EdgeEngineTests: EngineTestCase {
 
     func testOnACoreADropChoosesAgainWithoutItAndJoinsAsANewSession() async throws {
         let calls = ChooserCalls()
-        try makeEdgeEngine(chooser: { _, _, _, exclude in
+        try makeEdgeEngine(chooser: { _, _, _, exclude, _ in
             calls.record(exclude)
             if exclude.isEmpty {
                 return [ConnectionInfo(url: c2URL, via: .core, rttMs: 20, coreId: "ams"), ConnectionInfo(url: globalURL, via: .home)]
@@ -433,11 +471,36 @@ final class EdgeEngineTests: EngineTestCase {
     }
 
     func testAnEmptyChoiceMeansTheHome() async throws {
-        try makeEdgeEngine(chooser: { _, _, _, _ in [] })
+        try makeEdgeEngine(chooser: { _, _, _, _, _ in [] })
         let engine = self.engine!
         let outcome = Outcome { try await engine.connect() }
         let t = try await completeJoin(0)
         _ = try await outcome.value()
         XCTAssertEqual(t.url?.absoluteString, homeURL.absoluteString)
+    }
+}
+
+// MARK: - the join carries the token
+
+final class EdgeListSchemeTests: XCTestCase {
+    func testAPlainNodeInTheRegionListIsNotUsedUnlessTheListCameOverPlainHTTP() async {
+        let base = region()
+        let listedRegion = RegionInfo(
+            id: "sjc", name: base.name, status: .available, pingUrl: base.pingUrl, moderationMode: .local,
+            moderationProcessedIn: nil, rtcUrl: "http://sjc.rtc.purpleume.com/rtc",
+            edges: base.edges + [EdgeInfo(id: "sjc-e3", name: "Edge 3", rtcUrl: "ws://sjc-e3.rtc.purpleume.com/rtc", pingUrl: "https://sjc-e3.rtc.purpleume.com/ping")])
+        func chooser() -> EdgeChooser {
+            EdgeChooser(fetchRegions: { _ in [listedRegion] }, measureNode: { _, _, _ in (10, nil) }, nowMs: { 0 })
+        }
+
+        let secure = urls(await chooser().choose(region: "sjc", homeURL: homeURL, apiUrl: purpleumeDefaultAPIURL))
+        XCTAssertFalse(secure.contains { $0.hasPrefix("ws://") }, "\(secure)")
+        XCTAssertEqual(secure.last, homeURL.absoluteString, "the plain home falls back to the token's region")
+        XCTAssertTrue(secure.contains(e1URL.absoluteString))
+
+        // A region list from a local development server over plain HTTP may name plain nodes.
+        let dev = urls(await chooser().choose(region: "sjc", homeURL: homeURL, apiUrl: "http://localhost:8080"))
+        XCTAssertTrue(dev.contains("ws://sjc-e3.rtc.purpleume.com/rtc?v=1"), "\(dev)")
+        XCTAssertEqual(dev.last, "ws://sjc.rtc.purpleume.com/rtc?v=1")
     }
 }

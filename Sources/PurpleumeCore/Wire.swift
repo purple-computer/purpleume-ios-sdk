@@ -50,6 +50,8 @@ public struct WireTrack: Decodable, Equatable, Sendable {
     public let muted: Bool?
     public let moderation: String?
     public let moderationAction: String?
+    /// Present while `moderation` is `"paused"`.
+    public let moderationPause: WireModerationPause?
     public let layers: [TrackLayer]?
 
     /// Kind and source as the SDK's enums; `nil` when either is unknown to this SDK version.
@@ -74,6 +76,29 @@ public struct WireOwnTrack: Decodable, Equatable, Sendable {
     /// Present while the track is `"unavailable"` for a reason of its own: the fail mode in
     /// force for this track.
     public let moderationFailMode: String?
+    /// Present while `moderation` is `"paused"`.
+    public let moderationPause: WireModerationPause?
+}
+
+/// `Track.moderationPause`. Never fails to decode: a malformed member must not cost the track.
+public struct WireModerationPause: Decodable, Equatable, Sendable {
+    /// Open-ended: `"quota"`, `"review"`, or a value added later.
+    public let reason: String?
+    /// RFC 3339.
+    public let resumesAt: String?
+
+    enum CodingKeys: String, CodingKey { case reason, resumesAt }
+
+    public init(reason: String?, resumesAt: String?) {
+        self.reason = reason
+        self.resumesAt = resumesAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try? decoder.container(keyedBy: CodingKeys.self)
+        reason = try? c?.decode(String.self, forKey: .reason)
+        resumesAt = try? c?.decode(String.self, forKey: .resumesAt)
+    }
 }
 
 public struct WireParticipant: Decodable, Equatable, Sendable {
@@ -313,6 +338,10 @@ public struct ModerationMessage: Decodable, Sendable {
     public let category: String?
     public let action: String?
     public let incidentId: String?
+    /// With `"paused"`: why. Open-ended.
+    public let reason: String?
+    /// With `"paused"`: when moderation resumes by itself (RFC 3339), if known.
+    public let resumesAt: String?
 }
 
 public struct ModerationStatusMessage: Decodable, Sendable {

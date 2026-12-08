@@ -26,7 +26,9 @@ public enum RoomEvent: Sendable {
     case trackUnsubscribed(participant: RemoteParticipant, publication: RemoteTrackPublication, track: Track)
     /// A publication was muted or unmuted, by its publisher or by the server. Also fires
     /// after a resumed reconnect for a track of your own that the server muted or unmuted
-    /// while the connection was down. Your own mute is never undone by a reconnect.
+    /// while the connection was down. Your own mute is never undone by a reconnect. For your
+    /// own publications it also fires when who holds the mute changes (`mutedByServer`,
+    /// `mutedByPublisher`) while `muted` stays the same.
     case trackMuted(participant: Participant, publication: TrackPublication, muted: Bool)
     /// The server stopped sending a subscribed track: the downlink cannot carry it. `reason` is
     /// `"bandwidth"` today.
@@ -45,13 +47,24 @@ public enum RoomEvent: Sendable {
     ///
     /// `incidentId` identifies the moderation incident on the server (`moderation.incidentId`,
     /// the same id as in webhooks and the REST API), when the server gave one.
-    case moderation(participant: Participant, publication: TrackPublication, state: ModerationState, category: ModerationCategory, action: ModerationAction, incidentId: String?)
+    ///
+    /// `state == .paused`: the account's moderation was paused (Free plan moderation minutes
+    /// or free allowance used up, or the sign-up under review). The track is not analysed (fail
+    /// mode `open`: it keeps flowing; `closed`: the server holds it back); the SDK shows no blur and no placeholder. `reason` is `"quota"` or
+    /// `"review"` (open-ended: treat other values as opaque), `resumesAt` when it resumes by
+    /// itself (with `"quota"`), and `publication.moderationPause` holds both. `state ==
+    /// .resumed`: analysed again, `publication.moderation` is `.clear`. With `.paused` and
+    /// `.resumed`, `category` is empty and `action` is `.notify`: ignore them. `reason` and
+    /// `resumesAt` are `nil` for every other state.
+    case moderation(participant: Participant, publication: TrackPublication, state: ModerationState, category: ModerationCategory, action: ModerationAction, incidentId: String?, reason: String?, resumesAt: Date?)
     /// One moderated video track stopped being analysed, or is analysed again, while moderation
     /// as a whole is available. With `moderation == .unavailable` and `failMode == .closed` the
     /// server withholds that track and its `VideoView`s show a placeholder. `reason` is
     /// open-ended (`"project_concurrency"`, `"node_concurrency"`, `"remote_not_allowed"`,
     /// `"region_none"`, `"unsupported_codec"`, ...). Also fires after a resumed reconnect
-    /// for a track of your own whose status changed while the connection was down.
+    /// for a track of your own whose status changed while the connection was down. With
+    /// `moderation == .off` the track is no longer moderated (the project's moderation settings
+    /// changed): any blur or placeholder is removed.
     case trackModerationStatus(participant: Participant, publication: TrackPublication, moderation: TrackModerationState, reason: String?, failMode: ModerationFailMode)
     /// Moderation became unavailable or recovered, or is processed in another region.
     case moderationStatus(ModerationStatus)

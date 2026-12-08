@@ -1,7 +1,7 @@
 import Foundation
 
 /// Version reported in `join.client.version`.
-public let purpleumeSDKVersion = "0.1.0-beta.3"
+public let purpleumeSDKVersion = "0.1.0-beta.4"
 
 /// Region id, normally `"global"` (purpleUme places the room).
 public typealias RegionId = String
@@ -46,10 +46,17 @@ public enum ModerationAction: String, Sendable {
     }
 }
 
-/// Whether a track is currently flagged.
+/// What a `moderation` message says about a track.
 public enum ModerationState: String, Sendable {
     case flagged
     case clear
+    /// The account's moderation was paused: the track is not analysed (fail mode `open`: it keeps
+    /// flowing; `closed`: the server holds it back).
+    /// `reason` and `resumesAt` of the event say why and until when; `category` and `action`
+    /// carry nothing.
+    case paused
+    /// The account's moderation resumed: the track is analysed again (`clear`).
+    case resumed
 }
 
 /// Moderation state of a publication.
@@ -60,9 +67,47 @@ public enum TrackModerationState: String, Sendable {
     case flagged
     /// Moderation is temporarily down for this room.
     case unavailable
+    /// The account's moderation is paused (`TrackPublication.moderationPause` says why): the
+    /// track is not analysed (fail mode `open`: it keeps flowing; `closed`: the server holds it
+    /// back) and is never blurred or covered.
+    case paused
 
     public init(wire: String?) {
         self = TrackModerationState(rawValue: wire ?? "") ?? .off
+    }
+}
+
+/// Why the account's moderation is paused, and when it resumes by itself if that is known.
+public struct ModerationPause: Equatable, Sendable {
+    /// `"quota"` (the Free plan's moderation minutes or the free allowance are used up) or
+    /// `"review"` (the account's sign-up is under review). Open-ended: an unknown value is
+    /// passed through as it is.
+    public let reason: String
+    /// When moderation resumes by itself (the next billing period, with `"quota"`); `nil` when
+    /// no date is known.
+    public let resumesAt: Date?
+
+    public init(reason: String, resumesAt: Date? = nil) {
+        self.reason = reason
+        self.resumesAt = resumesAt
+    }
+
+    /// An RFC 3339 time, with or without a fraction; `nil` when absent or unreadable.
+    static func date(_ s: String?) -> Date? {
+        guard let s = s, !s.isEmpty else { return nil }
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = f.date(from: s) { return d }
+        f.formatOptions = [.withInternetDateTime]
+        return f.date(from: s)
+    }
+
+    /// The pause a Track object states: present exactly while `moderation` is `paused`. A
+    /// missing member (which the protocol does not allow) still gives a pause, with an empty
+    /// reason.
+    static func of(_ state: TrackModerationState, _ wire: WireModerationPause?) -> ModerationPause? {
+        guard state == .paused else { return nil }
+        return ModerationPause(reason: wire?.reason ?? "", resumesAt: date(wire?.resumesAt))
     }
 }
 
