@@ -397,6 +397,99 @@ final class MessagesTests: EngineTestCase {
         XCTAssertFalse(logs.text.contains("ticket-1"))
     }
 
+    // MARK: Sending while the connection is first opened (#234)
+
+    /// Start a send while the connection is being opened and wait until it waits for it.
+    private func earlySend(_ payload: String = "early", line: UInt = #line) async -> Outcome<SentMessage> {
+        let engine = self.engine!
+        let before = clock.requested(.messagesOpenWait).count
+        let outcome = Outcome { try await engine.sendMessage(payload) }
+        await waitUntil("the send to wait for the connection", line: line) { self.clock.requested(.messagesOpenWait).count > before }
+        XCTAssertFalse(outcome.isDone, line: line)
+        return outcome
+    }
+
+    func testASendRightAfterJoinedWaitsForReadyAndIsSentThen() async throws {
+        try await connectWithMessages(offer())
+        let early = await earlySend()
+        XCTAssertEqual(clock.pending(.messagesOpenWait), [10_000])
+        await waitUntil("hello on /data #0") { self.data.count == 1 && !self.data[0].sent("hello").isEmpty }
+        XCTAssertEqual(data[0].sent("message").count, 0)
+        let t = try await ready(0)
+        await waitUntil("the message to be sent") { t.sent("message").count == 1 }
+        let m = try XCTUnwrap(t.sent("message").first)
+        XCTAssertEqual(m["payload"] as? String, "early")
+        t.push(["type": "ack", "replyTo": m.id, "recipients": 2])
+        let result = try await early.value()
+        XCTAssertEqual(result.recipients, 2)
+        await waitUntil("the wait to be cancelled") { self.clock.pending(.messagesOpenWait).isEmpty }
+        await assertCallUntouched()
+    }
+
+    func testASendThatWaitsGivesUpAfterTenSeconds() async throws {
+        try await connectWithMessages(offer())
+        let early = await earlySend()
+        let waited = await clock.fireWhenPending(.messagesOpenWait)
+        XCTAssertEqual(waited, 10_000)
+        let e = await early.error()
+        XCTAssertEqual(e?.code, .notConnected)
+        // When it does open later, the message that gave up is not sent.
+        let t = try await ready(0)
+        await settle()
+        XCTAssertEqual(t.sent("message").count, 0)
+        await assertCallUntouched()
+    }
+
+    func testASendThatWaitsFailsWhenTheCallEndsOrIsLostMeanwhile() async throws {
+        for ends in [true, false] {
+            server = FakeServer()
+            clock = ManualScheduler()
+            try await connectWithMessages(offer())
+            let early = await earlySend()
+            if ends {
+                await engine.disconnect()
+            } else {
+                rtc[0].serverClose(1006)
+            }
+            let e = await early.error()
+            XCTAssertEqual(e?.code, .notConnected, "ends: \(ends)")
+            await waitUntil("the wait to be cancelled") { self.clock.pending(.messagesOpenWait).isEmpty }
+            for t in data { XCTAssertEqual(t.sent("message").count, 0, "ends: \(ends)") }
+            if !ends {
+                // While the call is away, sending fails at once.
+                let meanwhile = await refused("x")
+                XCTAssertEqual(meanwhile, .notConnected)
+                XCTAssertEqual(clock.requested(.messagesOpenWait), [10_000])
+            }
+            await engine.disconnect()
+        }
+    }
+
+    func testAfterABreakSendingStillFailsAtOnce() async throws {
+        let t = try await open()
+        t.serverClose(1006)
+        await reach(.connecting)
+        let meanwhile = await refused("x")
+        XCTAssertEqual(meanwhile, .notConnected)
+        XCTAssertEqual(clock.requested(.messagesOpenWait), [])
+
+        // A new session opens a connection for the first time again: a send waits for it.
+        let index = server.transports.count
+        rtc[0].serverClose(1006)
+        await clock.fireWhenPending(.reconnectDelay)
+        try await completeJoin(index, sid: "pa_new", data: offer("ticket-2"))
+        await waitUntil("a connection for the new session") {
+            self.data.contains { $0.sent("hello").first?["participantSid"] as? String == "pa_new" }
+        }
+        let early = await earlySend()
+        let next = try XCTUnwrap(data.last)
+        next.push(["type": "ready", "canSend": true, "pingIntervalMs": 25_000])
+        await waitUntil("the message to be sent") { next.sent("message").count == 1 }
+        let m = try XCTUnwrap(next.sent("message").first)
+        next.push(["type": "ack", "replyTo": m.id, "recipients": 0])
+        _ = try await early.value()
+    }
+
     func testIsReleasedWithTheEngine() async throws {
         let t = try await open()
         weak var connection = engine.messages

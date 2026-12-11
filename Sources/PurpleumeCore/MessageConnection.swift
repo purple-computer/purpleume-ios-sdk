@@ -50,6 +50,8 @@ public struct IncomingMessage: Equatable, Sendable {
 public actor MessageConnection {
     private static let helloTimeoutMs = 10_000
     private static let ackTimeoutMs = 10_000
+    /// How long a send waits for a connection that is being opened (#234).
+    private static let openWaitMs = 10_000
     private static let probeTimeoutMs = 5_000
     private static let firstDelayMs = 500
     private static let maxDelayMs = 30_000
@@ -74,6 +76,11 @@ public actor MessageConnection {
 
     private struct Pending {
         let continuation: CheckedContinuation<SentMessage, Error>
+        let timer: Task<Void, Never>
+    }
+
+    private struct Opening {
+        let continuation: CheckedContinuation<Bool, Never>
         let timer: Task<Void, Never>
     }
 
@@ -108,6 +115,11 @@ public actor MessageConnection {
     private var paused = false
     private var stopped = false
     private var pending: [Int: Pending] = [:]
+    /// Sends that wait for the connection being opened (#234), by a number of their own.
+    private var opening: [Int: Opening] = [:]
+    private var nextOpeningId = 0
+    /// The connection of this session has been open once.
+    private var opened = false
     private var retryTimer: Task<Void, Never>?
     private var helloTimer: Task<Void, Never>?
     private var probeTimer: Task<Void, Never>?
@@ -161,6 +173,7 @@ public actor MessageConnection {
             updated(rtcURL, participantSid, offer)
         case .pause:
             paused = true
+            settleOpening(false)
             retryTimer?.cancel()
             retryTimer = nil
         case .probe:
@@ -195,6 +208,7 @@ public actor MessageConnection {
         }
         drop(close: true)
         attempt = 0
+        opened = false
         connect()
     }
 
@@ -214,6 +228,13 @@ public actor MessageConnection {
         if payload.utf8.count > maxPayload { throw invalid("the payload is longer than \(maxPayload) bytes") }
         if let topic = topic, !Self.isTopic(topic) { throw invalid("a topic has 1 to 64 letters, digits or _ . : -") }
         if let to = to, !(1...Self.maxTo).contains(to.count) { throw invalid("\"to\" names 1 to \(Self.maxTo) identities") }
+        if state == .connecting && !opened && !stopped && !paused {
+            // Being opened for the first time in this session (right after `joined`): wait for it
+            // a moment rather than fail. After a break the send fails at once, as before
+            // (docs/data.md section 6). Nothing was sent yet, so this cannot deliver a message twice.
+            guard await waitForOpen() else { throw PurpleumeError(.notConnected, "messages are not connected") }
+            return try await send(payload, topic: topic, to: to)
+        }
         guard link != nil, state == .open else { throw PurpleumeError(.notConnected, "messages are not connected") }
         guard canSend else { throw PurpleumeError(.forbidden, "the token does not allow sending messages", retryable: false) }
 
@@ -228,6 +249,27 @@ public actor MessageConnection {
             pending[id] = Pending(continuation: c, timer: timer)
             transmit(message)
         }
+    }
+
+    /// Wait until the state leaves `connecting`, the call ends or is lost, or `openWaitMs` pass.
+    /// `true`: it became `open`.
+    private func waitForOpen() async -> Bool {
+        nextOpeningId += 1
+        let id = nextOpeningId
+        return await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
+            let timer = after(Self.openWaitMs, .messagesOpenWait) { $0.settleOpening(id, false) }
+            opening[id] = Opening(continuation: c, timer: timer)
+        }
+    }
+
+    private func settleOpening(_ id: Int, _ open: Bool) {
+        guard let o = opening.removeValue(forKey: id) else { return }
+        o.timer.cancel()
+        o.continuation.resume(returning: open)
+    }
+
+    private func settleOpening(_ open: Bool) {
+        for id in Array(opening.keys).sorted() { settleOpening(id, open) }
     }
 
     private func settle(_ id: Int, _ result: Result<SentMessage, Error>) {
@@ -393,6 +435,8 @@ public actor MessageConnection {
         guard state != next else { return }
         state = next
         stateSink.yield(next)
+        if next == .open { opened = true }
+        if next != .connecting { settleOpening(next == .open) }
     }
 
     // MARK: Timers

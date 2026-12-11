@@ -19,6 +19,7 @@ public enum SleepTag: String, Sendable {
     case messagesPing
     case messagesProbe
     case messagesRetry
+    case messagesOpenWait
     case adaptiveDebounce
 }
 

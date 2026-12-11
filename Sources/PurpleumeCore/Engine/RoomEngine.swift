@@ -272,7 +272,7 @@ public actor RoomEngine {
             do {
                 try await openConn(conn, timeoutMs: ProtocolTimers.openTimeoutMs)
             } catch {
-                throw joinFailure(error, "the server could not be reached")
+                throw joinFailure(error, Self.unreachableMessage(url))
             }
             log.debug(resume != nil ? "joining (resume)" : "joining", ["host": url.host])
             let reply: ServerMessage
@@ -305,6 +305,17 @@ public actor RoomEngine {
             closeConn(conn)
             throw error
         }
+    }
+
+    /// The text of the error for a WebSocket that did not open. The socket gives no
+    /// usable reason, so the text names the host and the usual cause: on a network
+    /// that passes plain HTTPS, a proxy, a firewall or a VPN can still stop WebSocket
+    /// connections.
+    static func unreachableMessage(_ url: URL) -> String {
+        let host = url.host ?? ""
+        return "the server could not be reached"
+            + (host.isEmpty ? "" : ": no WebSocket connection to \(host)")
+            + ". A proxy, a firewall or a VPN may be blocking it; test the network at https://purpleume.com/network-test/"
     }
 
     func joinFailure(_ error: Error, _ message: String) -> JoinFailure {

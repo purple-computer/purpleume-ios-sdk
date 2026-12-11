@@ -197,7 +197,9 @@ public struct ScreenOptions: Sendable {
 
 /// Options for publishing a track the application created itself.
 public struct PublishTrackOptions: Sendable {
-    /// Upper bound for the encoded bitrate, bits per second.
+    /// Upper bound for the encoded bitrate of a video track (`camera` or `screen`), bits per
+    /// second. Default: chosen by the SDK. Ignored for a `microphone` track: audio is sent at
+    /// the bitrate the Opus encoder chooses.
     public var maxBitrate: Int?
     /// Frame size of a video track, when known. Needed for simulcast.
     public var width: Int
