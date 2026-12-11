@@ -54,7 +54,11 @@ public final class AudioSessionController: ObservableObject {
             interruption: { began in
                 Task { @MainActor in onEvent(.audioInterruption(began: began)) }
             })
-        guard options.manageSession, !active else { return }
+        guard options.manageSession else {
+            adapter.followApplicationSession()
+            return
+        }
+        guard !active else { return }
         // One audio session for the process, shared by every room: the first room
         // configures and activates it, the others use it as it is.
         guard AudioSessionUsers.shared.acquire() else {
@@ -72,6 +76,12 @@ public final class AudioSessionController: ObservableObject {
             // The call can still work on the session the app (or a previous call) left in place.
             _ = AudioSessionUsers.shared.release()
         }
+    }
+
+    /// Before the microphone starts: with `manageSession: false`, take the application's session
+    /// as it is now (it may have changed since the room connected).
+    func prepareMicrophone() {
+        if !options.manageSession { adapter.followApplicationSession() }
     }
 
     func deactivate() {

@@ -337,6 +337,8 @@ final class PubSlot {
     var deferred = Deferred<String>()
     /// Set once the server assigned a track sid.
     var sid: String?
+    /// When an offer first carried this track (`Scheduler.nowMs`), for the timeout message.
+    var offeredAt: Double?
     /// The user muted the track (`setMuted`, or the camera on the way into the background).
     /// Kept apart from the server's mute: a mute the server lifts leaves the user's in force.
     var userMuted = false
@@ -475,6 +477,11 @@ struct LocalState {
     var name: String?
     var metadata: String?
     var permissions: ParticipantPermissions
+}
+
+/// A duration for a message: `12.3 s`.
+func durationText(_ ms: Double) -> String {
+    String(format: "%.1f s", max(0, ms) / 1000)
 }
 
 enum EngineConstants {

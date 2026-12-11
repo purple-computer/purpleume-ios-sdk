@@ -32,7 +32,11 @@ public struct AudioOptions: Sendable {
     }
 
     /// Let the SDK configure and activate the audio session (`playAndRecord`). Default true.
-    /// Set to false when the app manages `AVAudioSession` itself (for example with CallKit).
+    /// Set to false when the app manages `AVAudioSession` itself (for example with CallKit). The
+    /// SDK then keeps the app's category options and mode when WebRTC starts the microphone or
+    /// playout, as long as the category is `playAndRecord` (with another category WebRTC switches
+    /// to `playAndRecord`, which recording needs). Configure the session before `Room.connect`, or
+    /// at the latest before `publishMicrophone`.
     public var manageSession: Bool
     public var mode: Mode
     /// Route to the built-in speaker when no headset is connected. Default true.

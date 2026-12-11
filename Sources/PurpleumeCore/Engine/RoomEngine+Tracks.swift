@@ -103,7 +103,11 @@ extension RoomEngine {
 
     func publishTimedOut(_ slotId: Int) {
         guard let slot = pubSlots.first(where: { $0.id == slotId }), slot.sid == nil else { return }
-        dropSlot(slot, PurpleumeError(.timeout, "publish timed out"))
+        let now = scheduler.nowMs()
+        let offered = slot.offeredAt.map { "in an offer sent \(durationText(now - $0)) ago" } ?? "not in an offer yet"
+        let detail = "\(slot.source.rawValue) \(offered); \(offerStageNote(now))"
+        log.warn("publish timed out: \(detail)")
+        dropSlot(slot, PurpleumeError(.timeout, "publish timed out after \(EngineConstants.operationTimeoutMs) ms (\(detail))"))
         requestOffer()
     }
 
@@ -268,7 +272,9 @@ extension RoomEngine {
 
     func subscribeTimedOut(_ trackSid: String) {
         guard let slot = subSlots.first(where: { $0.pub.sid == trackSid }), !slot.established else { return }
-        _ = endSubscription(slot.pub, PurpleumeError(.timeout, "subscribe timed out"))
+        let detail = offerStageNote(scheduler.nowMs())
+        log.warn("subscribe timed out: \(detail)")
+        _ = endSubscription(slot.pub, PurpleumeError(.timeout, "subscribe timed out after \(EngineConstants.operationTimeoutMs) ms (\(detail))"))
         requestOffer()
     }
 

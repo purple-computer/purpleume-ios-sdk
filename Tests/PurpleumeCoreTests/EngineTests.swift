@@ -400,6 +400,20 @@ final class EnginePublishTests: EngineTestCase {
         XCTAssertEqual(events.names.filter { $0.hasPrefix("localTrackPublished") }, ["localTrackPublished(tr_a_0)", "localTrackPublished(tr_a_1)"])
     }
 
+    func testThePublishTimeoutSaysWhereThePublishStood() async throws {
+        let t = try await connect()
+        let (_, micRequest) = microphone()
+        let mic = publish(micRequest)
+        // The server takes the offer and never answers.
+        await waitUntil("the offer") { t.sent("offer").count == 1 }
+        _ = await clock.fireWhenPending(.operationTimeout)
+        let e = await mic.error()
+        XCTAssertEqual(e?.code, .timeout)
+        XCTAssertEqual(
+            e?.message,
+            "publish timed out after 15000 ms (microphone in an offer sent 15.0 s ago; waiting for the answer for 15.0 s)")
+    }
+
     func testCameraIsSimulcastByRequestWithTheFixedRidsAndAnnouncedLayers() async throws {
         let t = try await connect(maxCameraBitrate: 1_200_000)
         let (_, request) = camera(simulcast: true)

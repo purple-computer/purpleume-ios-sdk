@@ -19,12 +19,12 @@ The first published version supports the region `global`: a token for `global` c
 ## Install
 
 In Xcode: *File > Add Package Dependencies...*, enter
-`https://github.com/purple-computer/purpleume-ios-sdk` and choose *Exact Version* `0.1.0-beta.5`.
+`https://github.com/purple-computer/purpleume-ios-sdk` and choose *Exact Version* `0.1.0-beta.6`.
 Or in `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/purple-computer/purpleume-ios-sdk", exact: "0.1.0-beta.5"),
+    .package(url: "https://github.com/purple-computer/purpleume-ios-sdk", exact: "0.1.0-beta.6"),
 ],
 targets: [
     .target(name: "MyApp", dependencies: [
@@ -225,6 +225,9 @@ room.audio.availableOutputs
 ```
 
 Using CallKit or managing the session yourself: `ConnectOptions(audio: AudioOptions(manageSession: false))`.
+Set the category to `playAndRecord` with your options and mode before `Room.connect` (at the
+latest before `publishMicrophone`): the SDK then keeps them when WebRTC starts the microphone and
+playout. With another category, WebRTC switches to `playAndRecord`, which it needs to record.
 
 With several rooms at once, the session is configured by the first room that connects (with its
 `AudioOptions`) and deactivated only when the last one disconnects.

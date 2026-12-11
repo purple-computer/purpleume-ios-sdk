@@ -137,6 +137,17 @@ extension RoomEngine {
         state == .connected && pc != nil && signal?.isOpen == true
     }
 
+    func setOfferStage(_ stage: String) {
+        offerStage = stage
+        offerStageSince = scheduler.nowMs()
+    }
+
+    /// Where the offer/answer exchange stands, for a timeout message.
+    func offerStageNote(_ now: Double) -> String {
+        if offerStage != "idle" { return "\(offerStage) for \(durationText(now - offerStageSince))" }
+        return signal?.isOpen == true ? "no offer in progress" : "no offer in progress, signaling not connected"
+    }
+
     /// Ask for an offer that reflects the state as of now. Fire and forget.
     func requestOffer(iceRestart: Bool = false) {
         negotiation.request(iceRestart: iceRestart)
@@ -172,6 +183,7 @@ extension RoomEngine {
             } catch {
                 failure = PurpleumeError.wrap(error, fallback: .connectionFailed)
             }
+            setOfferStage("idle")
             // reset() or stop() already dealt with the requests of this cycle.
             guard let settled = negotiation.finish(cycle) else { return }
             for ticket in settled.tickets {
@@ -225,6 +237,7 @@ extension RoomEngine {
             pubs = pubSlots
             subs = orderedSubscriptions()
             released = Array(releasing.keys)
+            setOfferStage("creating an offer")
             let offer = try await pc.createOffer(iceRestart: iceRestart)
             if !isLive(generation, connId) { throw staleError }
             try await pc.setLocalOffer(offer)
@@ -256,6 +269,11 @@ extension RoomEngine {
             "iceRestart": iceRestart,
         ])
 
+        let sent = scheduler.nowMs()
+        for slot in pubs where slot.offeredAt == nil {
+            if let t = slot.transceiver, pc.mid(of: t) != nil { slot.offeredAt = sent }
+        }
+        setOfferStage("waiting for the answer")
         let reply: ServerMessage
         do {
             let offer = OfferRequest(sdp: sdp, publications: publications, subscriptions: subscriptions)
@@ -280,6 +298,7 @@ extension RoomEngine {
         guard reply.type == "answer", let answer = reply.decode(AnswerMessage.self) else {
             throw PurpleumeError(.internal, "unexpected reply to offer")
         }
+        setOfferStage("applying the answer")
         do {
             try await pc.setRemoteAnswer(answer.sdp)
         } catch {

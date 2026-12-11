@@ -671,6 +671,7 @@ public final class Room: ObservableObject {
             guard await CaptureAuthorization.request(.audio) else {
                 throw PurpleumeError(.devicePermissionDenied, "permission to use the microphone was denied")
             }
+            audio.prepareMicrophone()
             let media = MicrophoneCapture.make(
                 echoCancellation: microphoneOptions.echoCancellation,
                 noiseSuppression: microphoneOptions.noiseSuppression,

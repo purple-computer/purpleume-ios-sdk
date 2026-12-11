@@ -84,6 +84,9 @@ public actor RoomEngine {
     var idleSend: [String: [TransceiverID]] = [:]
     var idleRecv: [String: [TransceiverID]] = [:]
     var pendingCandidates: [WireCandidate] = []
+    /// The step of the offer/answer exchange in progress, and since when; see `offerStageNote`.
+    var offerStage = "idle"
+    var offerStageSince: Double = 0
     var pendingMutes: [Int: (slotId: Int, previous: Bool)] = [:]
     /// Ids of `subscriptionQuality` messages; a `not_found` reply to one is not worth a warning.
     var qualityRequests: Set<Int> = []

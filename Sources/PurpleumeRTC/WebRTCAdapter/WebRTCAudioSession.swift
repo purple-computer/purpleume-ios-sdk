@@ -102,6 +102,26 @@ final class AudioSessionAdapter: NSObject, RTCAudioSessionDelegate, @unchecked S
         return config
     }
 
+    /// For `manageSession: false`. WebRTC's audio unit applies `RTCAudioSessionConfiguration.webRTC()`
+    /// whenever it starts recording or playout, which would put back WebRTC's own options and mode
+    /// over the application's. Make that configuration the application's current one, so starting
+    /// audio changes nothing. Only for `playAndRecord`, the one category the audio unit records in:
+    /// with any other category WebRTC still switches to `playAndRecord`, as it must to record.
+    func followApplicationSession() {
+        let session = RTCAudioSession.sharedInstance()
+        session.lockForConfiguration()
+        defer { session.unlockForConfiguration() }
+        // [RTCAudioSession.h] session ; the AVAudioSession the application configured.
+        let current = session.session
+        guard current.category == .playAndRecord else { return }
+        // [RTCAudioSessionConfiguration.h] + webRTCConfiguration / + setWebRTCConfiguration:
+        let config = RTCAudioSessionConfiguration.webRTC()
+        config.category = current.category.rawValue
+        config.categoryOptions = current.categoryOptions
+        config.mode = current.mode.rawValue
+        RTCAudioSessionConfiguration.setWebRTC(config)
+    }
+
     func deactivate() {
         lock.lock()
         base = nil
